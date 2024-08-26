@@ -13,16 +13,20 @@ let package = Package(
             targets: ["Event"]),
     ],
     dependencies: [
-        .package(name: "Platform"),
-        .package(name: "Log"),
-        .package(name: "Test"),
+        .package(
+            name: "Platform"),
+        .package(
+            url: "https://github.com/apple/swift-log.git",
+            from: "1.0.0"),
+        .package(
+            name: "Test"),
     ],
     targets: [
         .target(
             name: "Event",
             dependencies: [
                 .product(name: "Platform", package: "platform"),
-                .product(name: "Log", package: "log"),
+                .product(name: "Logging", package: "swift-log"),
             ],
             swiftSettings: swift6),
         .executableTarget(

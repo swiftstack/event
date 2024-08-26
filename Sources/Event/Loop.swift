@@ -1,4 +1,3 @@
-import Log
 import Platform
 import Foundation
 
@@ -38,7 +37,7 @@ public actor Loop {
                 await Task.yield()
             }
         } catch {
-            print("poll error:", error)
+            logger.error("poll error: \(error)")
         }
     }
 
