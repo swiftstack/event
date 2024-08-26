@@ -3,11 +3,25 @@ import Foundation
 
 public actor Loop {
     var poller = Poller()
-    var eventHandlers: UnsafeMutableBufferPointer<Handlers>
+    var eventHandlers = EventHandlers()
 
     public var isTerminated = false
 
-    struct Handlers {
+    struct EventHandlers: ~Copyable {
+        let eventHandlers: UnsafeMutableBufferPointer<Loop.DescriptorHandlers>
+
+        init() {
+            eventHandlers = UnsafeMutableBufferPointer.allocate(
+                repeating: DescriptorHandlers(),
+                count: Descriptor.maxLimit)
+        }
+
+        deinit {
+            eventHandlers.deallocate()
+        }
+    }
+
+    struct DescriptorHandlers {
         var read: UnsafeContinuation<Void, Swift.Error>?
         var write: UnsafeContinuation<Void, Swift.Error>?
 
@@ -16,16 +30,6 @@ public actor Loop {
 
     public enum Error: Swift.Error {
         case descriptorAlreadyInUse
-    }
-
-    public init() {
-        eventHandlers = UnsafeMutableBufferPointer.allocate(
-            repeating: Handlers(),
-            count: Descriptor.maxLimit)
-    }
-
-    deinit {
-        eventHandlers.deallocate()
     }
 
     // FIXME: [Concurrency] adapt using custom executors
@@ -118,13 +122,17 @@ public actor Loop {
 
 public let loop: Loop = .init()
 
-extension UnsafeMutableBufferPointer where Element == Loop.Handlers {
-    typealias Watchers = Loop.Handlers
+extension Loop.EventHandlers {
+    typealias Watchers = Loop.DescriptorHandlers
 
     subscript(_ descriptor: Descriptor) -> Watchers {
-        get { self[Int(descriptor.rawValue)] }
-        set { self[Int(descriptor.rawValue)] = newValue }
+        get { eventHandlers[Int(descriptor.rawValue)] }
+        set { eventHandlers[Int(descriptor.rawValue)] = newValue }
     }
+}
+
+extension UnsafeMutableBufferPointer where Element == Loop.DescriptorHandlers {
+    typealias Watchers = Loop.DescriptorHandlers
 
     static func allocate(
         repeating element: Watchers,

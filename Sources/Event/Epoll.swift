@@ -32,7 +32,7 @@ extension Event {
     }
 }
 
-public struct TypeOptions: OptionSet {
+public struct TypeOptions: OptionSet, Sendable {
     public let rawValue: UInt32
 
     public init(rawValue: UInt32) {
