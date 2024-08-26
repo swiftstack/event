@@ -19,7 +19,8 @@ let package = Package(
             url: "https://github.com/apple/swift-log.git",
             from: "1.0.0"),
         .package(
-            name: "Test"),
+            url: "https://github.com/apple/swift-testing.git",
+            from: "0.12.0"),
     ],
     targets: [
         .target(
@@ -29,13 +30,12 @@ let package = Package(
                 .product(name: "Logging", package: "swift-log"),
             ],
             swiftSettings: swift6),
-        .executableTarget(
-            name: "Tests/Event",
+        .testTarget(
+            name: "Tests",
             dependencies: [
                 .target(name: "Event"),
-                .product(name: "Test", package: "test"),
+                .product(name: "Testing", package: "swift-testing"),
             ],
-            path: "Tests/Event",
             swiftSettings: swift6),
     ]
 )

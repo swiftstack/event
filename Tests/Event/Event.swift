@@ -1,4 +1,4 @@
-import Test
+import Testing
 import Platform
 @testable import Event
 
@@ -21,7 +21,8 @@ func createSocketPair() throws -> (Descriptor, Descriptor) {
     return sv
 }
 
-test("event") {
+@Test("event")
+func event() async throws {
     let message = "test"
     let sv = try createSocketPair()
 
@@ -37,16 +38,17 @@ test("event") {
         var buffer = [UInt8](repeating: 0, count: message.count)
         read(sv.1.rawValue, &buffer, message.count)
 
-        expect(String(decoding: buffer, as: UTF8.self) == message)
+        #expect(String(decoding: buffer, as: UTF8.self) == message)
 
         await loop.terminate()
     }
 
     await loop.run()
-    expect(await loop.isTerminated, "loop wasn't terminated")
+    #expect(await loop.isTerminated, "loop wasn't terminated")
 }
 
-test("event from another task") {
+@Test("event from another task")
+func eventFromAnotherTask() async throws {
     let message = "test"
     let sv = try createSocketPair()
 
@@ -64,13 +66,11 @@ test("event from another task") {
         var buffer = [UInt8](repeating: 0, count: message.count)
         read(sv.1.rawValue, &buffer, message.count)
 
-        expect(String(decoding: buffer, as: UTF8.self) == message)
+        #expect(String(decoding: buffer, as: UTF8.self) == message)
 
         await loop.terminate()
     }
 
     await loop.run()
-    expect(await loop.isTerminated, "loop wasn't terminated")
+    #expect(await loop.isTerminated, "loop wasn't terminated")
 }
-
-await run()
