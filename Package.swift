@@ -25,7 +25,12 @@ let package = Package(
             dependencies: [
                 .product(name: "Platform", package: "platform"),
                 .product(name: "Logging", package: "swift-log"),
-            ]),
+                .target(name: "CEpoll", condition: .when(platforms: [.linux])),
+            ],
+        ),
+        .systemLibrary(
+            name: "CEpoll",
+            path: "./Headers/CEpoll"),
         .testTarget(
             name: "Tests",
             dependencies: [
@@ -33,11 +38,6 @@ let package = Package(
             ]),
     ]
 )
-
-#if os(Linux)
-package.targets.append(.systemLibrary(name: "CEpoll", path: "./Headers/CEpoll"))
-package.targets[0].dependencies.append("CEpoll")
-#endif
 
 // MARK: - custom package source
 
