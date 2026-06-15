@@ -5,7 +5,11 @@ public actor Loop {
     var poller = Poller()
     var eventHandlers = EventHandlers()
 
-    public var isTerminated = false
+    public internal(set) var state: State = .idle
+
+    public enum State: Sendable {
+        case idle, running, terminating
+    }
 
     struct EventHandlers: ~Copyable {
         let eventHandlers: UnsafeMutableBufferPointer<Loop.DescriptorHandlers>
@@ -34,15 +38,18 @@ public actor Loop {
 
     // FIXME: [Concurrency] adapt using custom executors
     public func run(pollerTimeout: Duration = .milliseconds(2)) async {
-        isTerminated = false
+        precondition(state == .idle, "loop is already running")
+        state = .running
+
         do {
-            while !isTerminated {
+            while state == .running {
                 try await loop.poll(deadline: .now.advanced(by: pollerTimeout))
                 await Task.yield()
             }
         } catch {
             logger.error("poll error: \(error)")
         }
+        state = .idle
     }
 
     private func poll(deadline: Instant) throws {
@@ -53,7 +60,7 @@ public actor Loop {
     }
 
     public func terminate() {
-        isTerminated = true
+        state = .terminating
     }
 
     func scheduleReady(_ events: ArraySlice<Event>) {

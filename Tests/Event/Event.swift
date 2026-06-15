@@ -44,7 +44,7 @@ func event() async throws {
     }
 
     await loop.run()
-    #expect(await loop.isTerminated, "loop wasn't terminated")
+    #expect(await loop.state == .idle, "loop wasn't terminated")
 }
 
 @Test("event from another task")
@@ -72,5 +72,5 @@ func eventFromAnotherTask() async throws {
     }
 
     await loop.run()
-    #expect(await loop.isTerminated, "loop wasn't terminated")
+    #expect(await loop.state == .idle, "loop wasn't terminated")
 }

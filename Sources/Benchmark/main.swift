@@ -35,7 +35,7 @@ func communicate() async {
     }
 
     await loop.run(pollerTimeout: .zero)
-    let isTerminated = !loop.isRunning
+    let isTerminated = await loop.state == .idle
     precondition(isTerminated, "loop wasn't terminated")
 }
 
