@@ -44,3 +44,21 @@ func communicate() async {
 await benchmark(name: "Event") {
     await communicate()
 }
+
+print("")
+print("Round-trip latency (10k messages)")
+await benchmarkLatency(messages: 10_000, deadline: nil)
+await benchmarkLatency(messages: 10_000, deadline: .seconds(1))
+
+print("")
+print("High-load server (100k round trips)")
+for connections in [16, 64, 256] {
+    await benchmarkServer(
+        connections: connections,
+        totalMessages: 100_000,
+        deadline: nil)
+    await benchmarkServer(
+        connections: connections,
+        totalMessages: 100_000,
+        deadline: .seconds(1))
+}

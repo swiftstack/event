@@ -36,6 +36,8 @@ public actor Loop {
         case descriptorAlreadyInUse
     }
 
+    public init() {}
+
     // FIXME: [Concurrency] adapt using custom executors
     public func run(pollerTimeout: Duration = .milliseconds(2)) async {
         precondition(state == .idle, "loop is already running")
