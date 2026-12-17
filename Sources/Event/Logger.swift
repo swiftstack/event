@@ -1,3 +1,3 @@
-import Logging
+import Log
 
-let logger = Logger(label: "event.swiftstack.io")
+let logger = Log.Logger(label: "event.swiftstack.io")

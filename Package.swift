@@ -16,15 +16,14 @@ let package = Package(
         .package(
             name: "Platform"),
         .package(
-            url: "https://github.com/apple/swift-log.git",
-            from: "1.0.0"),
+            name: "Log"),
     ],
     targets: [
         .target(
             name: "Event",
             dependencies: [
                 .product(name: "Platform", package: "platform"),
-                .product(name: "Logging", package: "swift-log"),
+                .product(name: "Log", package: "log"),
                 .target(name: "CEpoll", condition: .when(platforms: [.linux])),
             ],
         ),
