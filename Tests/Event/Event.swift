@@ -21,56 +21,65 @@ func createSocketPair() throws -> (Descriptor, Descriptor) {
     return sv
 }
 
-@Test("event")
-func event() async throws {
-    let message = "test"
-    let sv = try createSocketPair()
+extension EventTests {
 
-    Task {
-        // wait for "can write" event
-        try await loop.wait(for: sv.0, event: .write, deadline: .now + 10.ms)
+    @Test("event")
+    func event() async throws {
+        let message = "test"
+        let sv = try createSocketPair()
 
-        write(sv.0.rawValue, message, message.count)
+        Task {
+            // wait for "can write" event
+            try await loop.wait(
+                for: sv.0,
+                event: .write,
+                deadline: .now + 10.ms)
 
-        // wait for "can read" event
-        try await loop.wait(for: sv.1, event: .read, deadline: .now + 10.ms)
+            write(sv.0.rawValue, message, message.count)
 
-        var buffer = [UInt8](repeating: 0, count: message.count)
-        read(sv.1.rawValue, &buffer, message.count)
+            // wait for "can read" event
+            try await loop.wait(for: sv.1, event: .read, deadline: .now + 10.ms)
 
-        #expect(String(decoding: buffer, as: UTF8.self) == message)
+            var buffer = [UInt8](repeating: 0, count: message.count)
+            read(sv.1.rawValue, &buffer, message.count)
 
-        await loop.terminate()
+            #expect(String(decoding: buffer, as: UTF8.self) == message)
+
+            await loop.terminate()
+        }
+
+        await loop.run()
+        #expect(await loop.state == .idle, "loop wasn't terminated")
     }
 
-    await loop.run()
-    #expect(await loop.state == .idle, "loop wasn't terminated")
-}
+    @Test("event from another task")
+    func eventFromAnotherTask() async throws {
+        let message = "test"
+        let sv = try createSocketPair()
 
-@Test("event from another task")
-func eventFromAnotherTask() async throws {
-    let message = "test"
-    let sv = try createSocketPair()
+        Task {
+            // wait for "can write" event
+            try await loop.wait(
+                for: sv.0,
+                event: .write,
+                deadline: .now + 10.ms)
 
-    Task {
-        // wait for "can write" event
-        try await loop.wait(for: sv.0, event: .write, deadline: .now + 10.ms)
+            write(sv.0.rawValue, message, message.count)
+        }
 
-        write(sv.0.rawValue, message, message.count)
+        Task {
+            // wait for "can read" event
+            try await loop.wait(for: sv.1, event: .read, deadline: .now + 10.ms)
+
+            var buffer = [UInt8](repeating: 0, count: message.count)
+            read(sv.1.rawValue, &buffer, message.count)
+
+            #expect(String(decoding: buffer, as: UTF8.self) == message)
+
+            await loop.terminate()
+        }
+
+        await loop.run()
+        #expect(await loop.state == .idle, "loop wasn't terminated")
     }
-
-    Task {
-        // wait for "can read" event
-        try await loop.wait(for: sv.1, event: .read, deadline: .now + 10.ms)
-
-        var buffer = [UInt8](repeating: 0, count: message.count)
-        read(sv.1.rawValue, &buffer, message.count)
-
-        #expect(String(decoding: buffer, as: UTF8.self) == message)
-
-        await loop.terminate()
-    }
-
-    await loop.run()
-    #expect(await loop.state == .idle, "loop wasn't terminated")
 }
