@@ -1,54 +1,16 @@
 import Platform
+import Synchronization
 
-public actor Loop {
-    var poller = Poller()
-    var eventHandlers = EventHandlers()
-    var timers = UniqueArray<Timer>()
-    var pendingCount = 0
-    var nextWaiterID: UInt64 = 0
+public struct Loop: ~Copyable, Sendable {
+    private let mutex: Mutex<LoopState>
 
-    public internal(set) var state: State = .idle
+    public init() {
+        mutex = Mutex(LoopState())
+    }
 
     public enum State: Sendable {
         case idle, running, terminating
     }
-
-    struct Waiter {
-        var continuation: UnsafeContinuation<Void, Swift.Error>
-        var id: UInt64
-    }
-
-    /// Pending waits with a deadline, sorted by it. The loop polls no longer
-    /// than the first one and expires the prefix after every poll.
-    struct Timer {
-        var deadline: Instant
-        var descriptor: Descriptor
-        var event: IOEvent
-        var id: UInt64
-    }
-
-    struct EventHandlers: ~Copyable {
-        let eventHandlers: UnsafeMutableBufferPointer<Loop.DescriptorHandlers>
-
-        init() {
-            eventHandlers = UnsafeMutableBufferPointer.allocate(
-                repeating: DescriptorHandlers(),
-                count: Descriptor.maxLimit)
-        }
-
-        deinit {
-            eventHandlers.deallocate()
-        }
-    }
-
-    struct DescriptorHandlers {
-        var read: Waiter?
-        var write: Waiter?
-
-        var isEmpty: Bool { read == nil && write == nil }
-    }
-
-    public init() {}
 
     public enum Error: Swift.Error {
         case descriptorAlreadyInUse
@@ -56,80 +18,265 @@ public actor Loop {
         case terminated
     }
 
+    public var state: State {
+        mutex.withLock { $0.state }
+    }
+
     // FIXME: [Concurrency] adapt using custom executors
-    public func run(pollerTimeout: Duration = .milliseconds(2)) async {
-        precondition(state == .idle, "loop is already running")
-        state = .running
-
-        do {
-            while state == .running {
-                try poll(deadline: pollDeadline(within: pollerTimeout))
-                expire(now: .now)
-                await Task.yield()
-            }
-        } catch {
-            logger.error("poll error: \(error)")
+    public borrowing func run(
+        pollerTimeout: Duration = .milliseconds(2)
+    ) async {
+        mutex.withLock { state in
+            precondition(state.state == .idle, "loop is already running")
+            state.state = .running
         }
-        state = .idle
-        cancelPending()
-    }
 
-    private func poll(deadline: Instant) throws {
-        let events = try poller.poll(deadline: deadline)
-        if events.count != 0 {
-            scheduleReady(events)
-        }
-    }
-
-    public func terminate() {
-        state = .terminating
-    }
-
-    func scheduleReady(_ events: ArraySlice<Event>) {
-        for event in events {
-            let pair = eventHandlers[event.descriptor]
-
-            guard !pair.isEmpty else { continue }
-
-            if event.typeOptions.contains(.read), let handler = pair.read {
-                removeContinuation(for: event.descriptor, event: .read)
-                handler.continuation.resume(returning: ())
+        while true {
+            var completions = UniqueArray<Completion>()
+            var pollError: Swift.Error?
+            let keepGoing = mutex.withLock { state -> Bool in
+                guard state.state == .running else { return false }
+                do {
+                    let deadline = state.pollDeadline(within: pollerTimeout)
+                    try state.pollStep(
+                        deadline: deadline,
+                        completions: &completions)
+                    state.expire(now: .now, completions: &completions)
+                } catch {
+                    pollError = error
+                    state.state = .idle
+                }
+                return state.state == .running
             }
 
-            if event.typeOptions.contains(.write), let handler = pair.write {
-                removeContinuation(for: event.descriptor, event: .write)
-                handler.continuation.resume(returning: ())
+            resume(&completions)
+            if pollError != nil {
+                logger.error("poll error")
+                break
             }
+            if !keepGoing {
+                break
+            }
+            await Task.yield()
+        }
+
+        var canceled = UniqueArray<Completion>()
+        mutex.withLock { state in
+            state.state = .idle
+            state.cancelPending(completions: &canceled)
+        }
+        resume(&canceled)
+    }
+
+    public borrowing func terminate() async {
+        mutex.withLock { state in
+            state.state = .terminating
         }
     }
 
-    public func wait(
+    public borrowing func wait(
         for socket: Descriptor,
         event: IOEvent,
         deadline: Instant?
     ) async throws {
-        let id = nextWaiterID
-        nextWaiterID &+= 1
         try await withUnsafeThrowingContinuation { continuation in
-            guard insertContinuation(
-                Waiter(continuation: continuation, id: id),
-                for: socket,
-                event: event) else {
-                return
+            let failure: Loop.Error? = mutex.withLock { state in
+                if state.eventHandlers.contains(socket, event: event) {
+                    return .descriptorAlreadyInUse
+                }
+                let id = state.nextWaiterID
+                state.nextWaiterID &+= 1
+                state.eventHandlers.insert(
+                    Waiter(continuation: continuation, id: id),
+                    for: socket,
+                    event: event)
+                state.pendingCount += 1
+                state.poller.add(socket: socket, event: event)
+                if let deadline {
+                    state.insertTimer(Timer(
+                        deadline: deadline,
+                        descriptor: socket,
+                        event: event,
+                        id: id))
+                }
+                return nil
             }
-            if let deadline {
-                insertTimer(Timer(
-                    deadline: deadline,
-                    descriptor: socket,
-                    event: event,
-                    id: id))
+            if let failure {
+                continuation.resume(throwing: failure)
             }
         }
     }
 
-    /// Sleeps no longer than the closest deadline, so a waiter cannot miss
-    /// its timeout by more than one poll.
-    func pollDeadline(within pollerTimeout: Duration) -> Instant {
+    private borrowing func resume(
+        _ completions: inout UniqueArray<Completion>
+    ) {
+        while !completions.isEmpty {
+            let completion = completions.removeLast()
+            if let error = completion.error {
+                completion.waiter.continuation.resume(throwing: error)
+            } else {
+                completion.waiter.continuation.resume(returning: ())
+            }
+        }
+    }
+}
+
+public let loop: Loop = .init()
+
+// MARK: - State
+
+struct Waiter: ~Copyable {
+    var continuation: UnsafeContinuation<Void, Swift.Error>
+    var id: UInt64
+}
+
+/// Pending waits with a deadline, kept as a min-heap by deadline.
+struct Timer: Copyable {
+    var deadline: Instant
+    var descriptor: Descriptor
+    var event: IOEvent
+    var id: UInt64
+}
+
+struct Completion: ~Copyable {
+    var waiter: Waiter
+    var error: Loop.Error?
+
+    init(waiter: consuming Waiter, error: Loop.Error?) {
+        self.waiter = waiter
+        self.error = error
+    }
+}
+
+struct Pending: ~Copyable {
+    var descriptor: Descriptor
+    var event: IOEvent
+    var waiter: Waiter
+
+    init(
+        descriptor: Descriptor,
+        event: IOEvent,
+        waiter: consuming Waiter
+    ) {
+        self.descriptor = descriptor
+        self.event = event
+        self.waiter = waiter
+    }
+}
+
+struct LoopState: ~Copyable {
+    var poller = Poller()
+    var eventHandlers = EventHandlers()
+    var timers = UniqueArray<Timer>()
+    var pendingCount = 0
+    var nextWaiterID: UInt64 = 0
+    var state: Loop.State = .idle
+}
+
+// MARK: - Poll and expire
+
+extension LoopState {
+    mutating func pollStep(
+        deadline: Instant,
+        completions: inout UniqueArray<Completion>
+    ) throws {
+        let events = try poller.poll(deadline: deadline)
+        guard events.count != 0 else { return }
+
+        for event in events {
+            let descriptor = event.descriptor
+
+            if event.typeOptions.contains(.read) {
+                if let waiter = detachWaiter(
+                    for: descriptor,
+                    event: .read
+                ) {
+                    completions.append(Completion(
+                        waiter: consume waiter,
+                        error: nil))
+                }
+            }
+
+            if event.typeOptions.contains(.write) {
+                if let waiter = detachWaiter(
+                    for: descriptor,
+                    event: .write
+                ) {
+                    completions.append(Completion(
+                        waiter: consume waiter,
+                        error: nil))
+                }
+            }
+        }
+    }
+
+    mutating func expire(
+        now: Instant,
+        completions: inout UniqueArray<Completion>
+    ) {
+        while !timers.isEmpty, timers[0].deadline <= now {
+            let timer = timers[0]
+            removeTimer(at: 0)
+            if let waiter = detachWaiter(
+                for: timer.descriptor,
+                event: timer.event,
+                matching: timer.id
+            ) {
+                completions.append(Completion(
+                    waiter: consume waiter,
+                    error: .timeout))
+            }
+        }
+    }
+
+    mutating func detachWaiter(
+        for descriptor: Descriptor,
+        event: IOEvent,
+        matching id: UInt64? = nil
+    ) -> Waiter? {
+        guard let info = eventHandlers.waiterInfo(
+            for: descriptor,
+            event: event
+        ), id == nil || info.id == id else {
+            return nil
+        }
+        guard let waiter = eventHandlers.takeWaiter(
+            for: descriptor,
+            event: event,
+            id: info.id
+        ) else {
+            return nil
+        }
+        if let timerIndex = info.timerIndex {
+            removeTimer(at: timerIndex)
+        }
+        pendingCount -= 1
+        poller.remove(socket: descriptor, event: event)
+        return waiter
+    }
+
+    mutating func cancelPending(
+        completions: inout UniqueArray<Completion>
+    ) {
+        timers.removeAll()
+        guard pendingCount > 0 else { return }
+
+        var pending = eventHandlers.drain()
+        while !pending.isEmpty {
+            let item = pending.removeLast()
+            poller.remove(socket: item.descriptor, event: item.event)
+            completions.append(Completion(
+                waiter: consume item.waiter,
+                error: .terminated))
+        }
+        pendingCount = 0
+    }
+}
+
+// MARK: - Timer heap
+
+extension LoopState {
+    mutating func pollDeadline(within pollerTimeout: Duration) -> Instant {
         let limit = Instant.now.advanced(by: pollerTimeout)
         guard !timers.isEmpty else {
             return limit
@@ -137,142 +284,350 @@ public actor Loop {
         return min(limit, timers[0].deadline)
     }
 
-    func insertTimer(_ timer: Timer) {
-        var index = timers.count
-        while index > 0, timers[index - 1].deadline > timer.deadline {
-            index -= 1
-        }
-        timers.insert(timer, at: index)
+    private func timerBefore(_ lhs: Timer, _ rhs: Timer) -> Bool {
+        lhs.deadline < rhs.deadline
     }
 
-    func removeTimer(id: UInt64) {
-        for i in 0..<timers.count where timers[i].id == id {
-            timers.remove(at: i)
-            return
-        }
+    private mutating func setTimerIndex(
+        for timer: Timer,
+        index: Int?
+    ) {
+        eventHandlers.setTimerIndex(
+            index,
+            for: timer.descriptor,
+            event: timer.event,
+            id: timer.id)
     }
 
-    func expire(now: Instant) {
-        var expired = 0
-        while expired < timers.count, timers[expired].deadline <= now {
-            expired += 1
-        }
-        guard expired > 0 else {
-            return
-        }
-        // Detach the prefix first: resuming may re-enter and remove timers.
-        let batch = UniqueArray(
-            capacity: expired,
-            copying: timers.span.extracting(0..<expired))
-        timers.removeSubrange(0..<expired)
+    private mutating func swapTimers(_ i: Int, _ j: Int) {
+        timers.swapAt(i, j)
+        setTimerIndex(for: timers[i], index: i)
+        setTimerIndex(for: timers[j], index: j)
+    }
 
-        for i in 0..<batch.count {
-            let timer = batch[i]
-            let waiter: Waiter?
-            switch timer.event {
-            case .read: waiter = eventHandlers[timer.descriptor].read
-            case .write: waiter = eventHandlers[timer.descriptor].write
+    private mutating func siftUp(_ index: Int) {
+        var child = index
+        while child > 0 {
+            let parent = (child - 1) >> 1
+            guard timerBefore(timers[child], timers[parent]) else {
+                break
             }
-            guard let waiter, waiter.id == timer.id else {
+            swapTimers(child, parent)
+            child = parent
+        }
+    }
+
+    private mutating func siftDown(_ index: Int) {
+        var parent = index
+        while true {
+            let left = (parent << 1) &+ 1
+            guard left < timers.count else {
+                break
+            }
+            let right = left &+ 1
+            var child = left
+            if right < timers.count,
+                timerBefore(timers[right], timers[left]) {
+                child = right
+            }
+            guard timerBefore(timers[child], timers[parent]) else {
+                break
+            }
+            swapTimers(child, parent)
+            parent = child
+        }
+    }
+
+    mutating func insertTimer(_ timer: Timer) {
+        timers.append(timer)
+        let index = timers.count - 1
+        setTimerIndex(for: timer, index: index)
+        siftUp(index)
+    }
+
+    mutating func removeTimer(at index: Int) {
+        setTimerIndex(for: timers[index], index: nil)
+        let last = timers.count - 1
+        if index == last {
+            timers.removeLast()
+            return
+        }
+        timers.swapAt(index, last)
+        setTimerIndex(for: timers[index], index: index)
+        timers.removeLast()
+        siftUp(index)
+        siftDown(index)
+    }
+}
+
+// MARK: - Event handlers
+
+struct EventHandlers: ~Copyable {
+    struct Slot: ~Copyable {
+        var key: Descriptor?
+        var tombstone = false
+        var readID: UInt64?
+        var writeID: UInt64?
+        var readTimerIndex: Int?
+        var writeTimerIndex: Int?
+        var read: Waiter?
+        var write: Waiter?
+    }
+
+    var slots: UniqueArray<Slot>
+    var count = 0
+    var tombstones = 0
+
+    init(capacity: Int = 16) {
+        slots = UniqueArray(minimumCapacity: capacity)
+        for _ in 0..<capacity {
+            slots.append(Slot())
+        }
+    }
+
+    private func hash(_ descriptor: Descriptor) -> Int {
+        return Int(descriptor.rawValue) &* 2_654_435_761
+    }
+
+    private func findOccupied(_ descriptor: Descriptor) -> Int? {
+        let mask = slots.count - 1
+        var index = hash(descriptor) & mask
+        while true {
+            if slots[index].key == nil {
+                if slots[index].tombstone {
+                    index = (index + 1) & mask
+                    continue
+                }
+                return nil
+            }
+            if slots[index].key?.rawValue == descriptor.rawValue {
+                return index
+            }
+            index = (index + 1) & mask
+        }
+    }
+
+    private func findInsertIndex(_ descriptor: Descriptor) -> Int {
+        let mask = slots.count - 1
+        var index = hash(descriptor) & mask
+        var firstTombstone: Int?
+        while true {
+            if slots[index].key == nil {
+                if slots[index].tombstone {
+                    if firstTombstone == nil {
+                        firstTombstone = index
+                    }
+                    index = (index + 1) & mask
+                    continue
+                }
+                return firstTombstone ?? index
+            }
+            index = (index + 1) & mask
+        }
+    }
+
+    private mutating func ensureCapacity() {
+        if (count + tombstones + 1) * 4 < slots.count * 3 {
+            return
+        }
+        if count * 2 < slots.count, tombstones > 0 {
+            rehash(to: slots.count)
+        } else {
+            rehash(to: slots.count * 2)
+        }
+    }
+
+    private mutating func rehash(to capacity: Int) {
+        var old = UniqueArray<Slot>()
+        swap(&slots, &old)
+        slots = UniqueArray(minimumCapacity: capacity)
+        for _ in 0..<capacity {
+            slots.append(Slot())
+        }
+
+        let oldCount = count
+        count = 0
+        tombstones = 0
+
+        for i in 0..<old.count {
+            guard old[i].key != nil, !old[i].tombstone else {
                 continue
             }
-            removeContinuation(for: timer.descriptor, event: timer.event)
-            waiter.continuation.resume(throwing: Error.timeout)
+            var read: Waiter? = nil
+            var write: Waiter? = nil
+            swap(&old[i].read, &read)
+            swap(&old[i].write, &write)
+
+            let key = old[i].key!
+            let readID = old[i].readID
+            let writeID = old[i].writeID
+            let index = findInsertIndex(key)
+            slots[index].key = key
+            slots[index].tombstone = false
+            slots[index].readID = readID
+            slots[index].writeID = writeID
+            slots[index].read = consume read
+            slots[index].write = consume write
+            count += 1
         }
+        assert(count == oldCount)
     }
 
-    @discardableResult
-    func insertContinuation(
-        _ waiter: Waiter,
-        for descriptor: Descriptor,
+    mutating func contains(
+        _ descriptor: Descriptor,
         event: IOEvent
     ) -> Bool {
-        switch event {
-        case .read:
-            guard eventHandlers[descriptor].read == nil else {
-                waiter.continuation.resume(throwing: Error.descriptorAlreadyInUse)
-                return false
-            }
-            eventHandlers[descriptor].read = waiter
-        case .write:
-            guard eventHandlers[descriptor].write == nil else {
-                waiter.continuation.resume(throwing: Error.descriptorAlreadyInUse)
-                return false
-            }
-            eventHandlers[descriptor].write = waiter
+        guard let index = findOccupied(descriptor) else {
+            return false
         }
-        pendingCount += 1
-        poller.add(socket: descriptor, event: event)
-        return true
+        switch event {
+        case .read: return slots[index].readID != nil
+        case .write: return slots[index].writeID != nil
+        }
     }
 
-    func removeContinuation(for descriptor: Descriptor, event: IOEvent) {
-        let id: UInt64
-        switch event {
-        case .read:
-            guard let waiter = eventHandlers[descriptor].read else { return }
-            id = waiter.id
-            eventHandlers[descriptor].read = nil
-        case .write:
-            guard let waiter = eventHandlers[descriptor].write else { return }
-            id = waiter.id
-            eventHandlers[descriptor].write = nil
-        }
-        pendingCount -= 1
-        poller.remove(socket: descriptor, event: event)
-        removeTimer(id: id)
-    }
-
-    /// Resumes everything still waiting when the loop stops, so a terminated
-    /// loop cannot leave callers suspended forever.
-    func cancelPending() {
-        timers.removeAll()
-        guard pendingCount > 0 else {
+    mutating func insert(
+        _ waiter: consuming Waiter,
+        for descriptor: Descriptor,
+        event: IOEvent
+    ) {
+        let id = waiter.id
+        if let index = findOccupied(descriptor) {
+            switch event {
+            case .read:
+                precondition(slots[index].readID == nil)
+                slots[index].readID = id
+                slots[index].read = consume waiter
+            case .write:
+                precondition(slots[index].writeID == nil)
+                slots[index].writeID = id
+                slots[index].write = consume waiter
+            }
             return
         }
-        for raw in 0..<Descriptor.maxLimit {
-            let descriptor = Descriptor(rawValue: Int32(raw))!
-            let pair = eventHandlers[descriptor]
-            if pair.isEmpty {
+
+        ensureCapacity()
+        let index = findInsertIndex(descriptor)
+        if slots[index].tombstone {
+            tombstones -= 1
+        }
+        slots[index].key = descriptor
+        slots[index].tombstone = false
+        count += 1
+        switch event {
+        case .read:
+            slots[index].readID = id
+            slots[index].read = consume waiter
+        case .write:
+            slots[index].writeID = id
+            slots[index].write = consume waiter
+        }
+    }
+
+    mutating func waiterInfo(
+        for descriptor: Descriptor,
+        event: IOEvent
+    ) -> (id: UInt64, timerIndex: Int?)? {
+        guard let index = findOccupied(descriptor) else {
+            return nil
+        }
+        switch event {
+        case .read:
+            guard let id = slots[index].readID else { return nil }
+            return (id, slots[index].readTimerIndex)
+        case .write:
+            guard let id = slots[index].writeID else { return nil }
+            return (id, slots[index].writeTimerIndex)
+        }
+    }
+
+    mutating func setTimerIndex(
+        _ timerIndex: Int?,
+        for descriptor: Descriptor,
+        event: IOEvent,
+        id: UInt64
+    ) {
+        guard let index = findOccupied(descriptor) else {
+            return
+        }
+        switch event {
+        case .read:
+            if slots[index].readID == id {
+                slots[index].readTimerIndex = timerIndex
+            }
+        case .write:
+            if slots[index].writeID == id {
+                slots[index].writeTimerIndex = timerIndex
+            }
+        }
+    }
+
+    mutating func takeWaiter(
+        for descriptor: Descriptor,
+        event: IOEvent,
+        id: UInt64
+    ) -> Waiter? {
+        guard let index = findOccupied(descriptor) else {
+            return nil
+        }
+        var result: Waiter? = nil
+        switch event {
+        case .read:
+            guard slots[index].readID == id else { return nil }
+            swap(&slots[index].read, &result)
+            slots[index].readID = nil
+            slots[index].readTimerIndex = nil
+        case .write:
+            guard slots[index].writeID == id else { return nil }
+            swap(&slots[index].write, &result)
+            slots[index].writeID = nil
+            slots[index].writeTimerIndex = nil
+        }
+        if slots[index].readID == nil && slots[index].writeID == nil {
+            slots[index].key = nil
+            slots[index].tombstone = true
+            count -= 1
+            tombstones += 1
+        }
+        return result
+    }
+
+    mutating func drain() -> UniqueArray<Pending> {
+        var result = UniqueArray<Pending>()
+        for i in 0..<slots.count {
+            guard slots[i].key != nil, !slots[i].tombstone else {
                 continue
             }
-            if let read = pair.read {
-                poller.remove(socket: descriptor, event: .read)
-                read.continuation.resume(throwing: Error.terminated)
+            let descriptor = slots[i].key!
+            if slots[i].readID != nil {
+                var waiter: Waiter? = nil
+                swap(&slots[i].read, &waiter)
+                if let waiter {
+                    result.append(Pending(
+                        descriptor: descriptor,
+                        event: .read,
+                        waiter: consume waiter))
+                }
             }
-            if let write = pair.write {
-                poller.remove(socket: descriptor, event: .write)
-                write.continuation.resume(throwing: Error.terminated)
+            if slots[i].writeID != nil {
+                var waiter: Waiter? = nil
+                swap(&slots[i].write, &waiter)
+                if let waiter {
+                    result.append(Pending(
+                        descriptor: descriptor,
+                        event: .write,
+                        waiter: consume waiter))
+                }
             }
-            eventHandlers[descriptor] = DescriptorHandlers()
+            slots[i].key = nil
+            slots[i].tombstone = false
+            slots[i].readID = nil
+            slots[i].writeID = nil
+            slots[i].readTimerIndex = nil
+            slots[i].writeTimerIndex = nil
         }
-        pendingCount = 0
-    }
-}
-
-public let loop: Loop = .init()
-
-extension Loop.EventHandlers {
-    typealias Watchers = Loop.DescriptorHandlers
-
-    subscript(_ descriptor: Descriptor) -> Watchers {
-        get { eventHandlers[Int(descriptor.rawValue)] }
-        set { eventHandlers[Int(descriptor.rawValue)] = newValue }
-    }
-}
-
-extension UnsafeMutableBufferPointer where Element == Loop.DescriptorHandlers {
-    typealias Watchers = Loop.DescriptorHandlers
-
-    static func allocate(
-        repeating element: Watchers,
-        count: Int
-    ) -> UnsafeMutableBufferPointer<Watchers> {
-        let pointer = UnsafeMutablePointer<Watchers>.allocate(capacity: count)
-        pointer.initialize(repeating: element, count: count)
-
-        return UnsafeMutableBufferPointer(
-            start: pointer,
-            count: Descriptor.maxLimit)
+        count = 0
+        tombstones = 0
+        return result
     }
 }

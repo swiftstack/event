@@ -11,7 +11,7 @@ import Synchronization
 private let payload: [UInt8] = (0..<128).map { UInt8(truncatingIfNeeded: $0) }
 
 private func echo(
-    _ loop: Loop,
+    _ loop: borrowing Loop,
     _ socket: Descriptor,
     _ messages: Int,
     _ deadline: Duration?
@@ -46,7 +46,7 @@ private func echo(
 }
 
 private func client(
-    _ loop: Loop,
+    _ loop: borrowing Loop,
     _ socket: Descriptor,
     _ messages: Int,
     _ deadline: Duration?
@@ -82,7 +82,7 @@ private func client(
 
 private func finish(
     _ state: borrowing Mutex<(remaining: Int, completed: Int)>,
-    _ loop: Loop,
+    _ loop: borrowing Loop,
     _ completed: Int
 ) async {
     let isLast = state.withLock { value -> Bool in
@@ -115,8 +115,8 @@ func benchmarkServer(
     for i in 0..<pairs.count {
         let pair = pairs[i]
         _ = Task {
-            let completed = await echo(loop, pair.1, perConnection, deadline)
-            await finish(state, loop, completed)
+            _ = await echo(loop, pair.1, perConnection, deadline)
+            await finish(state, loop, 0)
         }
         _ = Task {
             let completed = await client(loop, pair.0, perConnection, deadline)
@@ -127,7 +127,11 @@ func benchmarkServer(
     // The loop is not expected to hang, but a missing wakeup must not wedge
     // the whole benchmark.
     let watchdog = Task {
-        try? await Task<Never, Never>.sleep(for: .seconds(30))
+        do {
+            try await Task<Never, Never>.sleep(for: .seconds(30))
+        } catch {
+            return
+        }
         await loop.terminate()
     }
 

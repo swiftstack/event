@@ -35,7 +35,7 @@ func communicate() async {
     }
 
     await loop.run(pollerTimeout: .zero)
-    let isTerminated = await loop.state == .idle
+    let isTerminated = loop.state == .idle
     precondition(isTerminated, "loop wasn't terminated")
 }
 
@@ -58,6 +58,19 @@ for connections in [16, 64, 256] {
         totalMessages: 100_000,
         deadline: nil)
     await benchmarkServer(
+        connections: connections,
+        totalMessages: 100_000,
+        deadline: .seconds(1))
+}
+
+print("")
+print("Scattered wakeups (100k round trips)")
+for connections in [16, 64, 256] {
+    await benchmarkScatteredServer(
+        connections: connections,
+        totalMessages: 100_000,
+        deadline: nil)
+    await benchmarkScatteredServer(
         connections: connections,
         totalMessages: 100_000,
         deadline: .seconds(1))

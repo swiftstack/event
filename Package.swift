@@ -26,7 +26,11 @@ let package = Package(
                 .product(name: "Log", package: "log"),
                 .target(name: "CEpoll", condition: .when(platforms: [.linux])),
             ],
-        ),
+            swiftSettings: [
+                .enableExperimentalFeature("Lifetimes"),
+                .treatWarning("EmbeddedRestrictions", as: .error),
+            ]),
+
         .systemLibrary(
             name: "CEpoll",
             path: "./Headers/CEpoll"),
@@ -34,6 +38,7 @@ let package = Package(
             name: "Tests",
             dependencies: [
                 .target(name: "Event"),
+                .product(name: "Platform", package: "platform"),
             ]),
         .executableTarget(
             name: "Benchmark",

@@ -49,7 +49,7 @@ extension EventTests {
         }
 
         await loop.run()
-        #expect(await loop.state == .idle, "loop wasn't terminated")
+        #expect(loop.state == .idle, "loop wasn't terminated")
     }
 
     @Test("event from another task")
@@ -80,6 +80,61 @@ extension EventTests {
         }
 
         await loop.run()
-        #expect(await loop.state == .idle, "loop wasn't terminated")
+        #expect(loop.state == .idle, "loop wasn't terminated")
     }
+
+    @Test("timeout")
+    func timeout() async throws {
+        let loop = Loop()
+        let sv = try createSocketPair()
+
+        let waiter = Task {
+            do {
+                try await loop.wait(
+                    for: sv.0,
+                    event: .read,
+                    deadline: .now + 5.ms)
+                await loop.terminate()
+                return false
+            } catch Loop.Error.timeout {
+                await loop.terminate()
+                return true
+            } catch {
+                await loop.terminate()
+                return false
+            }
+        }
+
+        await loop.run(pollerTimeout: .milliseconds(1))
+        #expect(await waiter.value, "wait did not time out")
+    }
+
+    @Test("terminate pending waiter")
+    func terminatePending() async throws {
+        let loop = Loop()
+        let sv = try createSocketPair()
+
+        let waiter = Task {
+            do {
+                try await loop.wait(
+                    for: sv.0,
+                    event: .read,
+                    deadline: nil)
+                return false
+            } catch Loop.Error.terminated {
+                return true
+            } catch {
+                return false
+            }
+        }
+
+        let runner = Task {
+            await loop.run(pollerTimeout: .milliseconds(1))
+        }
+        try await Task.sleep(for: .milliseconds(5))
+        await loop.terminate()
+        await runner.value
+        #expect(await waiter.value, "pending wait was not canceled")
+    }
+
 }
