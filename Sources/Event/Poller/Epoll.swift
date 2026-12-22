@@ -1,6 +1,5 @@
 #if os(Linux)
 
-import CEpoll
 @_spi(PlatformSystem) import Platform
 
 @_spi(EventDriver)
@@ -70,11 +69,12 @@ public struct Epoll: ~Copyable, PollerProtocol {
     var descriptor: Descriptor
 
     public init() {
-        let fd = epoll_create1(Int32(EPOLL_CLOEXEC))
-        guard let descriptor = Descriptor(owning: fd) else {
+        do {
+            self.descriptor = try Platform.makeEpoll(
+                flags: Int32(EPOLL_CLOEXEC))
+        } catch {
             fatalError("epoll init failed")
         }
-        self.descriptor = descriptor
     }
 
     public mutating func poll(
@@ -83,17 +83,11 @@ public struct Epoll: ~Copyable, PollerProtocol {
     ) throws -> Int {
         var count: Int32 = -1
         while count < 0 {
-            count = events.withUnsafeMutableBufferPointer { buffer in
-                guard let baseAddress = buffer.baseAddress else {
-                    return 0
-                }
-                return epoll_wait(
-                    descriptor.rawValue,
-                    baseAddress,
-                    Int32(buffer.count),
-                    deadline?.timeoutSinceNow ?? -1)
-            }
-            guard count >= 0 || errno == EINTR else {
+            count = Platform.epollWait(
+                descriptor,
+                into: &events,
+                timeout: deadline?.timeoutSinceNow ?? -1)
+            guard count >= 0 || Platform.interrupted() else {
                 throw SystemError()
             }
         }
@@ -106,17 +100,17 @@ public struct Epoll: ~Copyable, PollerProtocol {
         mask: IOEventMask
     ) {
         var event = Event(descriptor: socket, mask: mask)
-        let result = epoll_ctl(
-            descriptor.rawValue,
-            EPOLL_CTL_ADD,
-            socket,
-            &event)
+        let result = Platform.epollControl(
+            descriptor,
+            operation: EPOLL_CTL_ADD,
+            target: socket,
+            event: &event)
         if result < 0, errno == EEXIST {
-            _ = epoll_ctl(
-                descriptor.rawValue,
-                EPOLL_CTL_MOD,
-                socket,
-                &event)
+            _ = Platform.epollControl(
+                descriptor,
+                operation: EPOLL_CTL_MOD,
+                target: socket,
+                event: &event)
         }
     }
 
@@ -129,11 +123,11 @@ public struct Epoll: ~Copyable, PollerProtocol {
         let operation = remaining.isEmpty
             ? EPOLL_CTL_DEL
             : EPOLL_CTL_MOD
-        _ = epoll_ctl(
-            descriptor.rawValue,
-            operation,
-            socket,
-            &event)
+        _ = Platform.epollControl(
+            descriptor,
+            operation: operation,
+            target: socket,
+            event: &event)
     }
 }
 

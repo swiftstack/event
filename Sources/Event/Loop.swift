@@ -1,5 +1,7 @@
 @_spi(PlatformSystem) import Platform
 import Synchronization
+import _Concurrency
+import Log
 
 public enum EventError: Swift.Error, Sendable {
     case descriptorAlreadyInUse

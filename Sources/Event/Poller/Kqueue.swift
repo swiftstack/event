@@ -92,12 +92,12 @@ public struct Kqueue: ~Copyable, PollerProtocol {
     var descriptor: Descriptor
 
     public init() {
-        let fd = kqueue()
-        guard let descriptor = Descriptor(owning: fd) else {
+        do {
+            self.descriptor = try Platform.makeKqueue()
+        } catch {
             fatalError("kqueue init failed")
         }
         descriptor.flags |= FD_CLOEXEC
-        self.descriptor = descriptor
     }
 
     public mutating func poll(
@@ -107,27 +107,12 @@ public struct Kqueue: ~Copyable, PollerProtocol {
         var count: Int32 = -1
 
         while count < 0 {
-            count = events.withUnsafeMutableBufferPointer { buffer in
-                if let deadline = deadline {
-                    var timeout = deadline.timeoutSinceNow
-                    return kevent(
-                        descriptor.rawValue,
-                        nil,
-                        0,
-                        buffer.baseAddress,
-                        Int32(buffer.count),
-                        &timeout)
-                }
-                return kevent(
-                    descriptor.rawValue,
-                    nil,
-                    0,
-                    buffer.baseAddress,
-                    Int32(buffer.count),
-                    nil)
-            }
+            count = Platform.keventWait(
+                descriptor,
+                into: &events,
+                timeout: deadline?.timeoutSinceNow)
 
-            guard count >= 0 || errno == EINTR else {
+            guard count >= 0 || Platform.interrupted() else {
                 throw SystemError()
             }
         }
@@ -137,14 +122,7 @@ public struct Kqueue: ~Copyable, PollerProtocol {
 
     private mutating func submit(_ change: Event) {
         var change = change
-        var timeout = timespec(tv_sec: 0, tv_nsec: 0)
-        _ = kevent(
-            descriptor.rawValue,
-            &change,
-            1,
-            nil,
-            0,
-            &timeout)
+        _ = Platform.keventSubmit(descriptor, change: &change)
     }
 
     public mutating func add(

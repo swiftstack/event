@@ -24,16 +24,12 @@ let package = Package(
             dependencies: [
                 .product(name: "Platform", package: "platform"),
                 .product(name: "Log", package: "log"),
-                .target(name: "CEpoll", condition: .when(platforms: [.linux])),
             ],
             swiftSettings: [
                 .enableExperimentalFeature("Lifetimes"),
                 .treatWarning("EmbeddedRestrictions", as: .error),
             ]),
 
-        .systemLibrary(
-            name: "CEpoll",
-            path: "./Headers/CEpoll"),
         .testTarget(
             name: "Tests",
             dependencies: [

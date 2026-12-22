@@ -1,4 +1,5 @@
 @_spi(PlatformSystem) import Platform
+import _Concurrency
 
 private let descriptorRuntime = Loop()
 

@@ -1,3 +1,4 @@
+import _Concurrency
 import Platform
 
 public typealias Instant = ContinuousClock.Instant
