@@ -31,37 +31,72 @@ func createSocketPair() throws -> SocketPair {
         server: Descriptor(owning: sv.1)!)
 }
 
+private func write(
+    _ descriptor: borrowing Descriptor,
+    _ bytes: [UInt8]
+) throws -> Int {
+    return try Platform.write(descriptor, bytes.span)
+}
+
+private func read(
+    _ descriptor: borrowing Descriptor,
+    into buffer: inout UniqueArray<UInt8>
+) throws -> Int {
+    var span = buffer.mutableSpan
+    return try Platform.read(descriptor, to: &span)
+}
+
+private func matches(
+    _ buffer: borrowing UniqueArray<UInt8>,
+    _ expected: [UInt8]
+) -> Bool {
+    guard buffer.count == expected.count else {
+        return false
+    }
+    for index in 0..<expected.count
+        where buffer[index] != expected[index] {
+        return false
+    }
+    return true
+}
+
 extension EventTests {
 
     @Test("event")
     func event() async throws {
-        let message = "test"
+        let message = [UInt8]("test".utf8)
         let sv = try createSocketPair()
 
         try await sv.client.wait(for: .write, deadline: .now + 10.ms)
-        _ = write(sv.client.rawValue, message, message.count)
+        _ = try write(sv.client, message)
         try await sv.server.wait(for: .read, deadline: .now + 10.ms)
 
-        var buffer = [UInt8](repeating: 0, count: message.count)
-        _ = read(sv.server.rawValue, &buffer, message.count)
-        #expect(String(decoding: buffer, as: UTF8.self) == message)
+        var buffer = UniqueArray<UInt8>(
+            repeating: 0,
+            count: message.count)
+        _ = try read(sv.server, into: &buffer)
+        let isExpected = matches(buffer, message)
+        #expect(isExpected)
     }
 
     @Test("event from another task")
     func eventFromAnotherTask() async throws {
-        let message = "test"
+        let message = [UInt8]("test".utf8)
         let sv = try createSocketPair()
 
         let writer = Task {
             try await sv.client.wait(for: .write, deadline: .now + 10.ms)
-            _ = write(sv.client.rawValue, message, message.count)
+            _ = try write(sv.client, message)
         }
 
         let reader = Task {
             try await sv.server.wait(for: .read, deadline: .now + 10.ms)
-            var buffer = [UInt8](repeating: 0, count: message.count)
-            _ = read(sv.server.rawValue, &buffer, message.count)
-            #expect(String(decoding: buffer, as: UTF8.self) == message)
+            var buffer = UniqueArray<UInt8>(
+                repeating: 0,
+                count: message.count)
+            _ = try read(sv.server, into: &buffer)
+            let isExpected = matches(buffer, message)
+            #expect(isExpected)
         }
 
         try await writer.value
@@ -71,8 +106,7 @@ extension EventTests {
     @Test("descriptor wait ready")
     func descriptorWaitReady() async throws {
         let sv = try createSocketPair()
-        var byte: UInt8 = 42
-        _ = write(sv.client.rawValue, &byte, 1)
+        _ = try write(sv.client, [42])
 
         try await sv.server.wait(for: .read, deadline: .now + 100.ms)
     }
@@ -117,8 +151,7 @@ extension EventTests {
         }
 
         try await writer.value
-        var byte: UInt8 = 7
-        _ = write(sv.server.rawValue, &byte, 1)
+        _ = try write(sv.server, [7])
         try await reader.value
     }
 
@@ -129,8 +162,7 @@ extension EventTests {
             try await sv.server.wait(for: .read)
         }
         try await Task.sleep(for: .milliseconds(5))
-        var byte: UInt8 = 9
-        _ = write(sv.client.rawValue, &byte, 1)
+        _ = try write(sv.client, [9])
         try await reader.value
     }
 
@@ -194,9 +226,8 @@ extension EventTests {
         }
 
         try await Task.sleep(for: .milliseconds(5))
-        var byte: UInt8 = 1
         for (index, pair) in pairs.enumerated() where index % 2 == 0 {
-            _ = write(pair.server.rawValue, &byte, 1)
+            _ = try write(pair.server, [1])
         }
         for (index, waiter) in waiters.enumerated() {
             let ready = await waiter.value
