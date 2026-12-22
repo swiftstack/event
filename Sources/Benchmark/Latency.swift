@@ -1,4 +1,4 @@
-import Event
+@_spi(EventDriver) import Event
 import Platform
 
 // Round-trip latency over a single connection: the client timestamps every

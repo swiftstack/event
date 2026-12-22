@@ -3,10 +3,13 @@
 import CEpoll
 import Platform
 
+@_spi(EventDriver)
 public typealias Poller = Epoll
+@_spi(EventDriver)
 public typealias Event = epoll_event
 
 extension Descriptor {
+    @_spi(EventDriver)
     public static var maxLimit: Int {
         var rlim = rlimit()
         guard getrlimit(Int32(RLIMIT_NOFILE.rawValue), &rlim) >= 0 else {
@@ -16,6 +19,7 @@ extension Descriptor {
     }
 }
 
+@_spi(EventDriver)
 extension Event {
     init(descriptor: Descriptor, mask: IOEventMask) {
         var events: UInt32 = 0
@@ -30,6 +34,7 @@ extension Event {
     }
 }
 
+@_spi(EventDriver)
 public struct TypeOptions: OptionSet, Sendable {
     public let rawValue: UInt32
 
@@ -45,6 +50,7 @@ public struct TypeOptions: OptionSet, Sendable {
     fileprivate static let rdhup = TypeOptions(rawValue: EPOLLRDHUP.rawValue)
 }
 
+@_spi(EventDriver)
 extension Event {
     public var typeOptions: TypeOptions {
         return TypeOptions(rawValue: self.events)
@@ -59,6 +65,7 @@ extension Event {
     }
 }
 
+@_spi(EventDriver)
 public struct Epoll: PollerProtocol {
     var descriptor: Descriptor
     var events: [Event]

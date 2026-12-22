@@ -4,6 +4,7 @@ public enum IOEvent: Sendable {
     case read, write
 }
 
+@_spi(EventDriver)
 public struct IOEventMask: OptionSet, Sendable {
     public let rawValue: UInt8
 

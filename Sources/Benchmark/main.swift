@@ -1,4 +1,4 @@
-import Event
+@_spi(EventDriver) import Event
 import Platform
 
 let iterations = 100_000

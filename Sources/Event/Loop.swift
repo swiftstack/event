@@ -8,6 +8,7 @@ public enum EventError: Swift.Error, Sendable {
     case cancelled
 }
 
+@_spi(EventDriver)
 public struct Loop: ~Copyable, Sendable {
     private let mutex: Mutex<LoopState>
 
@@ -219,6 +220,7 @@ public struct Loop: ~Copyable, Sendable {
     }
 }
 
+@_spi(EventDriver)
 public let loop: Loop = .init()
 
 // MARK: - State

@@ -2,15 +2,19 @@
 
 import Platform
 
+@_spi(EventDriver)
 public typealias Poller = Kqueue
+@_spi(EventDriver)
 public typealias Event = kevent
 
 extension Descriptor {
+    @_spi(EventDriver)
     public static var maxLimit: Int {
         return Int(OPEN_MAX)
     }
 }
 
+@_spi(EventDriver)
 extension Event {
     enum Action {
         case add, delete
@@ -41,6 +45,7 @@ extension Event {
     }
 }
 
+@_spi(EventDriver)
 public struct TypeOptions: OptionSet, Sendable {
     public let rawValue: Int16
 
@@ -63,6 +68,7 @@ private struct FlagOptions: OptionSet, Sendable {
     static let eof = FlagOptions(rawValue: UInt16(EV_EOF))
 }
 
+@_spi(EventDriver)
 extension Event {
     public var typeOptions: TypeOptions {
         return TypeOptions(rawValue: self.filter)
@@ -81,6 +87,7 @@ extension Event {
     }
 }
 
+@_spi(EventDriver)
 public struct Kqueue: PollerProtocol {
     var descriptor: Descriptor
     var events: [Event]
