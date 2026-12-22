@@ -16,7 +16,9 @@ private func echo(
     _ messages: Int,
     _ deadline: Duration?
 ) async -> Int {
-    var buffer = [UInt8](repeating: 0, count: payload.count)
+    var buffer = UniqueArray<UInt8>(
+        repeating: 0,
+        count: payload.count)
     var completed = 0
     for _ in 0..<messages {
         do {
@@ -27,7 +29,13 @@ private func echo(
         } catch {
             break
         }
-        let count = read(socket.rawValue, &buffer, buffer.count)
+        var count = 0
+        do {
+            var span = buffer.mutableSpan
+            count = try Platform.read(socket, to: &span)
+        } catch {
+            break
+        }
         guard count > 0 else {
             break
         }
@@ -39,7 +47,13 @@ private func echo(
         } catch {
             break
         }
-        _ = write(socket.rawValue, buffer, count)
+        do {
+            _ = try Platform.write(
+                socket,
+                buffer.span.extracting(0..<count))
+        } catch {
+            break
+        }
         completed += 1
     }
     return completed
@@ -51,7 +65,9 @@ private func client(
     _ messages: Int,
     _ deadline: Duration?
 ) async -> Int {
-    var buffer = [UInt8](repeating: 0, count: payload.count)
+    var buffer = UniqueArray<UInt8>(
+        repeating: 0,
+        count: payload.count)
     var completed = 0
     for _ in 0..<messages {
         do {
@@ -62,7 +78,11 @@ private func client(
         } catch {
             break
         }
-        _ = write(socket.rawValue, payload, payload.count)
+        do {
+            _ = try Platform.write(socket, payload.span)
+        } catch {
+            break
+        }
         do {
             try await loop.wait(
                 for: socket,
@@ -71,7 +91,13 @@ private func client(
         } catch {
             break
         }
-        let count = read(socket.rawValue, &buffer, buffer.count)
+        var count = 0
+        do {
+            var span = buffer.mutableSpan
+            count = try Platform.read(socket, to: &span)
+        } catch {
+            break
+        }
         guard count > 0 else {
             break
         }

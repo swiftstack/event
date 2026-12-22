@@ -19,7 +19,7 @@ func benchmarkLatency(
     let pair = try! createSocketPair()
 
     let echo = Task {
-        var buffer = [UInt8](repeating: 0, count: 64)
+        var buffer = UniqueArray<UInt8>(repeating: 0, count: 64)
         while true {
             do {
                 try await loop.wait(
@@ -29,7 +29,13 @@ func benchmarkLatency(
             } catch {
                 break
             }
-            let count = read(pair.server.rawValue, &buffer, buffer.count)
+            var count = 0
+            do {
+                var span = buffer.mutableSpan
+                count = try Platform.read(pair.server, to: &span)
+            } catch {
+                break
+            }
             guard count > 0 else {
                 break
             }
@@ -41,15 +47,21 @@ func benchmarkLatency(
             } catch {
                 break
             }
-            _ = write(pair.server.rawValue, buffer, count)
+            do {
+                _ = try Platform.write(
+                    pair.server,
+                    buffer.span.extracting(0..<count))
+            } catch {
+                break
+            }
         }
     }
 
     let client = Task { () -> [Double] in
         var samples = [Double]()
         samples.reserveCapacity(messages)
-        var buffer = [UInt8](repeating: 0, count: 64)
-        let payload: [UInt8] = [0x2A]
+        var buffer = UniqueArray<UInt8>(repeating: 0, count: 64)
+        let payload = UniqueArray<UInt8>(copying: [0x2A])
 
         for _ in 0..<messages {
             let start = ContinuousClock.now
@@ -61,7 +73,11 @@ func benchmarkLatency(
             } catch {
                 break
             }
-            _ = write(pair.client.rawValue, payload, payload.count)
+            do {
+                _ = try Platform.write(pair.client, payload.span)
+            } catch {
+                break
+            }
             do {
                 try await loop.wait(
                     for: pair.client,
@@ -70,7 +86,13 @@ func benchmarkLatency(
             } catch {
                 break
             }
-            let count = read(pair.client.rawValue, &buffer, buffer.count)
+            var count = 0
+            do {
+                var span = buffer.mutableSpan
+                count = try Platform.read(pair.client, to: &span)
+            } catch {
+                break
+            }
             guard count > 0 else {
                 break
             }
@@ -95,6 +117,4 @@ func benchmarkLatency(
                 + " max \(Int(samples.last!)) µs")
     }
 
-    close(pair.client.rawValue)
-    close(pair.server.rawValue)
 }

@@ -1,47 +1,20 @@
 #if os(macOS) || os(iOS)
 
 @_spi(PlatformSystem) import Platform
+import Synchronization
 
 @_spi(EventDriver)
 public typealias Poller = Kqueue
 @_spi(EventDriver)
 public typealias Event = kevent
 
-extension Descriptor {
-    @_spi(EventDriver)
-    public static var maxLimit: Int {
-        return Int(OPEN_MAX)
-    }
-}
-
 @_spi(EventDriver)
 extension Event {
-    enum Action {
-        case add, delete
-    }
-
-    init(descriptor: Int32, type: IOEvent, action: Action) {
-        let filter: Int32
-        switch type {
-        case .read: filter = EVFILT_READ
-        case .write: filter = EVFILT_WRITE
+    public var token: PollToken {
+        guard let udata = self.udata else {
+            return PollToken(rawValue: 0)
         }
-        let flags: Int32
-        switch action {
-        case .add: flags = EV_ADD
-        case .delete: flags = EV_DELETE
-        }
-        self.init(
-            ident: UInt(descriptor),
-            filter: Int16(filter),
-            flags: UInt16(flags),
-            fflags: 0,
-            data: 0,
-            udata: nil)
-    }
-
-    public var descriptor: Int32 {
-        return Int32(self.ident)
+        return PollToken(rawValue: UInt64(UInt(bitPattern: udata)))
     }
 }
 
@@ -59,10 +32,6 @@ public struct TypeOptions: OptionSet, Sendable {
 
 private struct FlagOptions: OptionSet, Sendable {
     let rawValue: UInt16
-
-    static let add = FlagOptions(rawValue: UInt16(EV_ADD))
-    static let delete = FlagOptions(rawValue: UInt16(EV_DELETE))
-    static let oneShot = FlagOptions(rawValue: UInt16(EV_ONESHOT))
 
     static let error = FlagOptions(rawValue: UInt16(EV_ERROR))
     static let eof = FlagOptions(rawValue: UInt16(EV_EOF))
@@ -90,6 +59,7 @@ extension Event {
 @_spi(EventDriver)
 public struct Kqueue: ~Copyable, PollerProtocol, Sendable {
     var descriptor: Descriptor
+    let registrations: Mutex<PollRegistrations>
 
     public init() {
         do {
@@ -98,6 +68,14 @@ public struct Kqueue: ~Copyable, PollerProtocol, Sendable {
             fatalError("kqueue init failed")
         }
         descriptor.flags |= FD_CLOEXEC
+        self.registrations = Mutex(PollRegistrations())
+    }
+
+    private func filter(for event: IOEvent) -> Int16 {
+        switch event {
+        case .read: return Int16(EVFILT_READ)
+        case .write: return Int16(EVFILT_WRITE)
+        }
     }
 
     public func poll(
@@ -120,25 +98,45 @@ public struct Kqueue: ~Copyable, PollerProtocol, Sendable {
         return Int(count)
     }
 
-    private func submit(_ change: Event) {
-        var change = change
-        _ = Platform.keventSubmit(descriptor, change: &change)
-    }
-
     public func add(
-        socket: Int32,
+        handle: Descriptor.Handle,
+        token: PollToken,
         event: IOEvent,
         mask _: IOEventMask
     ) {
-        submit(Event(descriptor: socket, type: event, action: .add))
+        registrations.withLock { registrations in
+            registrations.insert(token: token, handle: handle)
+        }
+        _ = Platform.keventSubmit(
+            descriptor,
+            target: handle,
+            filter: filter(for: event),
+            flags: UInt16(EV_ADD))
     }
 
     public func remove(
-        socket: Int32,
+        token: PollToken,
         event: IOEvent,
-        remaining _: IOEventMask
+        remaining: IOEventMask
     ) {
-        submit(Event(descriptor: socket, type: event, action: .delete))
+        let handle: Descriptor.Handle?
+        if remaining.isEmpty {
+            handle = registrations.withLock { registrations in
+                registrations.remove(token: token)
+            }
+        } else {
+            handle = registrations.withLock { registrations in
+                registrations.handle(for: token)
+            }
+        }
+        guard let handle else {
+            return
+        }
+        _ = Platform.keventSubmit(
+            descriptor,
+            target: handle,
+            filter: filter(for: event),
+            flags: UInt16(EV_DELETE))
     }
 }
 

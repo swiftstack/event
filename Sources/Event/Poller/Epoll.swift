@@ -1,35 +1,17 @@
 #if os(Linux)
 
 @_spi(PlatformSystem) import Platform
+import Synchronization
 
 @_spi(EventDriver)
 public typealias Poller = Epoll
 @_spi(EventDriver)
 public typealias Event = epoll_event
 
-extension Descriptor {
-    @_spi(EventDriver)
-    public static var maxLimit: Int {
-        var rlim = rlimit()
-        guard getrlimit(Int32(RLIMIT_NOFILE.rawValue), &rlim) >= 0 else {
-            return 0
-        }
-        return Int(rlim.rlim_max)
-    }
-}
-
 @_spi(EventDriver)
 extension Event {
-    init(descriptor: Int32, mask: IOEventMask) {
-        var events: UInt32 = 0
-        if mask.contains(.read) { events |= EPOLLIN.rawValue }
-        if mask.contains(.write) { events |= EPOLLOUT.rawValue }
-        let data = epoll_data_t(fd: descriptor)
-        self.init(events: events, data: data)
-    }
-
-    public var descriptor: Int32 {
-        return self.data.fd
+    public var token: PollToken {
+        return PollToken(rawValue: self.data.u64)
     }
 }
 
@@ -67,6 +49,7 @@ extension Event {
 @_spi(EventDriver)
 public struct Epoll: ~Copyable, PollerProtocol, Sendable {
     var descriptor: Descriptor
+    let registrations: Mutex<PollRegistrations>
 
     public init() {
         do {
@@ -75,6 +58,14 @@ public struct Epoll: ~Copyable, PollerProtocol, Sendable {
         } catch {
             fatalError("epoll init failed")
         }
+        self.registrations = Mutex(PollRegistrations())
+    }
+
+    private func maskBits(_ mask: IOEventMask) -> UInt32 {
+        var events: UInt32 = 0
+        if mask.contains(.read) { events |= EPOLLIN.rawValue }
+        if mask.contains(.write) { events |= EPOLLOUT.rawValue }
+        return events
     }
 
     public func poll(
@@ -95,39 +86,55 @@ public struct Epoll: ~Copyable, PollerProtocol, Sendable {
     }
 
     public func add(
-        socket: Int32,
+        handle: Descriptor.Handle,
+        token: PollToken,
         event _: IOEvent,
         mask: IOEventMask
     ) {
-        var event = Event(descriptor: socket, mask: mask)
+        registrations.withLock { registrations in
+            registrations.insert(token: token, handle: handle)
+        }
+        let eventMask = maskBits(mask)
         let result = Platform.epollControl(
             descriptor,
             operation: EPOLL_CTL_ADD,
-            target: socket,
-            event: &event)
+            target: handle,
+            mask: eventMask)
         if result < 0, errno == EEXIST {
             _ = Platform.epollControl(
                 descriptor,
                 operation: EPOLL_CTL_MOD,
-                target: socket,
-                event: &event)
+                target: handle,
+                mask: eventMask)
         }
     }
 
     public func remove(
-        socket: Int32,
+        token: PollToken,
         event _: IOEvent,
         remaining: IOEventMask
     ) {
-        var event = Event(descriptor: socket, mask: remaining)
+        let handle: Descriptor.Handle?
+        if remaining.isEmpty {
+            handle = registrations.withLock { registrations in
+                registrations.remove(token: token)
+            }
+        } else {
+            handle = registrations.withLock { registrations in
+                registrations.handle(for: token)
+            }
+        }
+        guard let handle else {
+            return
+        }
         let operation = remaining.isEmpty
             ? EPOLL_CTL_DEL
             : EPOLL_CTL_MOD
         _ = Platform.epollControl(
             descriptor,
             operation: operation,
-            target: socket,
-            event: &event)
+            target: handle,
+            mask: maskBits(remaining))
     }
 }
 

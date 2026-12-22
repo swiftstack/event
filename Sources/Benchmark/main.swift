@@ -5,7 +5,7 @@ let iterations = 100_000
 
 @MainActor
 func communicate() async {
-    let message = [UInt8]("Hello, World!".utf8)
+    let message = UniqueArray<UInt8>(copying: "Hello, World!".utf8)
 
     let sv = try! createSocketPair()
 
@@ -16,21 +16,37 @@ func communicate() async {
                 event: .write,
                 deadline: .now.advanced(by: .milliseconds(10))
             )
-            write(sv.client.rawValue, message, message.count)
+            do {
+                _ = try Platform.write(sv.client, message.span)
+            } catch {
+                break
+            }
         }
     }
 
     Task {
-        var buffer = [UInt8](repeating: 0, count: message.count)
+        var buffer = UniqueArray<UInt8>(
+            repeating: 0,
+            count: message.count)
         for _ in 0..<iterations {
             try await loop.wait(
                 for: sv.server,
                 event: .read,
                 deadline: .now.advanced(by: .milliseconds(10))
             )
-            read(sv.server.rawValue, &buffer, message.count)
+            do {
+                var span = buffer.mutableSpan
+                _ = try Platform.read(sv.server, to: &span)
+            } catch {
+                break
+            }
         }
-        precondition(buffer == message)
+        var equal = true
+        for index in 0..<message.count where buffer[index] != message[index] {
+            equal = false
+            break
+        }
+        precondition(equal)
         await loop.terminate()
     }
 

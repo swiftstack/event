@@ -8,12 +8,12 @@ extension Descriptor {
         for event: IOEvent,
         deadline: Instant? = nil
     ) async throws {
-        let socket = rawValue
+        let handle = self.handle
         let id = descriptorRuntime.allocateWaiterID()
         try await withTaskCancellationHandler {
             try await withUnsafeThrowingContinuation { continuation in
                 let result = descriptorRuntime.enqueue(
-                    for: socket,
+                    for: handle,
                     event: event,
                     deadline: deadline,
                     id: id,
