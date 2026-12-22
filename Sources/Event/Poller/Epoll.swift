@@ -1,7 +1,6 @@
 #if os(Linux)
 
 @_spi(PlatformSystem) import Platform
-import Synchronization
 
 @_spi(EventDriver)
 public typealias Poller = Epoll
@@ -49,7 +48,6 @@ extension Event {
 @_spi(EventDriver)
 public struct Epoll: ~Copyable, PollerProtocol, Sendable {
     var descriptor: Descriptor
-    let registrations: LockedState<PollRegistrations>
 
     public init() {
         do {
@@ -58,7 +56,6 @@ public struct Epoll: ~Copyable, PollerProtocol, Sendable {
         } catch {
             fatalError("epoll init failed")
         }
-        self.registrations = LockedState(PollRegistrations())
     }
 
     private func maskBits(_ mask: IOEventMask) -> UInt32 {
@@ -87,13 +84,9 @@ public struct Epoll: ~Copyable, PollerProtocol, Sendable {
 
     public func add(
         handle: Descriptor.Handle,
-        token: PollToken,
         event _: IOEvent,
         mask: IOEventMask
     ) {
-        registrations.withLock { registrations in
-            registrations.insert(token: token, handle: handle)
-        }
         let eventMask = maskBits(mask)
         let result = Platform.epollControl(
             descriptor,
@@ -110,23 +103,10 @@ public struct Epoll: ~Copyable, PollerProtocol, Sendable {
     }
 
     public func remove(
-        token: PollToken,
+        handle: Descriptor.Handle,
         event _: IOEvent,
         remaining: IOEventMask
     ) {
-        let handle: Descriptor.Handle?
-        if remaining.isEmpty {
-            handle = registrations.withLock { registrations in
-                registrations.remove(token: token)
-            }
-        } else {
-            handle = registrations.withLock { registrations in
-                registrations.handle(for: token)
-            }
-        }
-        guard let handle else {
-            return
-        }
         let operation = remaining.isEmpty
             ? EPOLL_CTL_DEL
             : EPOLL_CTL_MOD
@@ -136,6 +116,8 @@ public struct Epoll: ~Copyable, PollerProtocol, Sendable {
             target: handle,
             mask: maskBits(remaining))
     }
+
+    public func flush() {}
 }
 
 #endif

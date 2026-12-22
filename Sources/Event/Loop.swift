@@ -23,7 +23,6 @@ public struct Loop: ~Copyable, Sendable {
         let wakeupHandle = wakeup.read.handle
         poller.add(
             handle: wakeupHandle,
-            token: PollToken(rawValue: wakeupHandle.token),
             event: .read,
             mask: .read)
     }
@@ -53,6 +52,7 @@ public struct Loop: ~Copyable, Sendable {
         mutex.withLock { state in
             precondition(state.state == .idle, "loop is already running")
             state.state = .running
+            state.signalWakeup = pollerTimeout != .zero
         }
 
         var pollEvents = UniqueArray<Event>(repeating: Event(), count: 256)
@@ -109,17 +109,22 @@ public struct Loop: ~Copyable, Sendable {
         var canceled = UniqueArray<Completion>()
         mutex.withLock { state in
             state.state = .idle
+            state.signalWakeup = true
             state.cancelPending(completions: &canceled)
         }
         applyCommands()
+        poller.flush()
         resume(&canceled)
     }
 
     public borrowing func terminate() async {
-        mutex.withLock { state in
+        let shouldSignal = mutex.withLock { state -> Bool in
             state.state = .terminating
+            return state.signalWakeup
         }
-        signalWakeup()
+        if shouldSignal {
+            signalWakeup()
+        }
     }
 
     public borrowing func wait(
@@ -158,24 +163,30 @@ public struct Loop: ~Copyable, Sendable {
         id: UInt64,
         continuation: UnsafeContinuation<Void, Swift.Error>,
         autoStart: Bool
-    ) -> (failure: Loop.Error?, startDriver: Bool) {
+    ) -> (
+        failure: Loop.Error?,
+        startDriver: Bool,
+        signal: Bool
+    ) {
         if Task.isCancelled {
-            return (.cancelled, false)
+            return (.cancelled, false, false)
         }
         let token = PollToken(rawValue: handle.token)
         let result = mutex.withLock { state
-            -> (failure: Loop.Error?, startDriver: Bool) in
+            -> (failure: Loop.Error?, startDriver: Bool, signal: Bool) in
             if state.eventHandlers.contains(token, event: event) {
-                return (.descriptorAlreadyInUse, false)
+                return (.descriptorAlreadyInUse, false, false)
             }
             state.eventHandlers.insert(
-                Waiter(continuation: continuation, id: id),
+                Waiter(
+                    continuation: continuation,
+                    id: id,
+                    handle: handle),
                 for: token,
                 event: event)
             state.pendingCount += 1
             state.queue(.add(
                 handle: handle,
-                token: token,
                 event: event,
                 mask: state.eventHandlers.mask(for: token)))
             if let deadline {
@@ -187,11 +198,11 @@ public struct Loop: ~Copyable, Sendable {
             }
             if autoStart && !state.autoDriverRunning {
                 state.autoDriverRunning = true
-                return (nil, true)
+                return (nil, true, state.signalWakeup)
             }
-            return (nil, false)
+            return (nil, false, state.signalWakeup)
         }
-        if result.failure == nil {
+        if result.failure == nil, result.signal {
             signalWakeup()
         }
         return result
@@ -200,6 +211,7 @@ public struct Loop: ~Copyable, Sendable {
     func cancelWaiter(id: UInt64) {
         var completions = UniqueArray<Completion>()
         var canceled = false
+        var shouldSignal = false
         mutex.withLock { state in
             if let pending = state.eventHandlers.takeWaiter(id: id) {
                 if let timerIndex = pending.timerIndex {
@@ -207,7 +219,7 @@ public struct Loop: ~Copyable, Sendable {
                 }
                 state.pendingCount -= 1
                 state.queue(.remove(
-                    token: pending.token,
+                    handle: pending.waiter.handle,
                     event: pending.event,
                     remaining: state.eventHandlers.mask(
                         for: pending.token)))
@@ -215,9 +227,10 @@ public struct Loop: ~Copyable, Sendable {
                     waiter: consume pending.waiter,
                     error: .cancelled))
                 canceled = true
+                shouldSignal = state.signalWakeup
             }
         }
-        if canceled {
+        if canceled, shouldSignal {
             signalWakeup()
         }
         resume(&completions)
@@ -245,6 +258,7 @@ public struct Loop: ~Copyable, Sendable {
                     state.cancelPending(completions: &completions)
                 }
                 applyCommands()
+                poller.flush()
                 resume(&completions)
                 logger.error("poll error")
                 continue
@@ -302,15 +316,14 @@ public struct Loop: ~Copyable, Sendable {
 
         for index in 0..<commands.count {
             switch commands[index] {
-            case .add(let handle, let token, let event, let mask):
+            case .add(let handle, let event, let mask):
                 poller.add(
                     handle: handle,
-                    token: token,
                     event: event,
                     mask: mask)
-            case .remove(let token, let event, let remaining):
+            case .remove(let handle, let event, let remaining):
                 poller.remove(
-                    token: token,
+                    handle: handle,
                     event: event,
                     remaining: remaining)
             }
@@ -347,6 +360,7 @@ public let loop: Loop = .init()
 struct Waiter: ~Copyable {
     var continuation: UnsafeContinuation<Void, Swift.Error>
     var id: UInt64
+    var handle: Descriptor.Handle
 }
 
 /// Pending waits with a deadline, kept as a min-heap by deadline.
@@ -389,11 +403,10 @@ struct Pending: ~Copyable {
 enum PollerCommand: Copyable {
     case add(
         handle: Descriptor.Handle,
-        token: PollToken,
         event: IOEvent,
         mask: IOEventMask)
     case remove(
-        token: PollToken,
+        handle: Descriptor.Handle,
         event: IOEvent,
         remaining: IOEventMask)
 }
@@ -407,6 +420,7 @@ struct LoopState: ~Copyable {
     var nextWaiterID: UInt64 = 0
     var state: Loop.State = .idle
     var autoDriverRunning = false
+    var signalWakeup = true
 }
 
 // MARK: - Poll and expire
@@ -494,7 +508,7 @@ extension LoopState {
         }
         pendingCount -= 1
         queue(.remove(
-            token: token,
+            handle: waiter.handle,
             event: event,
             remaining: eventHandlers.mask(for: token)))
         return waiter
@@ -510,7 +524,7 @@ extension LoopState {
         while !pending.isEmpty {
             let item = pending.removeLast()
             queue(.remove(
-                token: item.token,
+                handle: item.waiter.handle,
                 event: item.event,
                 remaining: []))
             completions.append(Completion(

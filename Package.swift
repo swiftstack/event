@@ -43,6 +43,13 @@ let package = Package(
                 .product(name: "Platform", package: "platform"),
             ]
         ),
+        .executableTarget(
+            name: "BenchmarkWait",
+            dependencies: [
+                .target(name: "Event"),
+                .product(name: "Platform", package: "platform"),
+            ]
+        ),
     ]
 )
 

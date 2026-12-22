@@ -8,6 +8,8 @@ public typealias Poller = Kqueue
 @_spi(EventDriver)
 public typealias Event = kevent
 
+extension Event: @retroactive @unchecked Sendable {}
+
 @_spi(EventDriver)
 extension Event {
     public var token: PollToken {
@@ -56,10 +58,14 @@ extension Event {
     }
 }
 
+struct KqueueState: ~Copyable {
+    var changes = UniqueArray<Event>()
+}
+
 @_spi(EventDriver)
 public struct Kqueue: ~Copyable, PollerProtocol, Sendable {
     var descriptor: Descriptor
-    let registrations: LockedState<PollRegistrations>
+    let state: LockedState<KqueueState>
 
     public init() {
         do {
@@ -68,7 +74,7 @@ public struct Kqueue: ~Copyable, PollerProtocol, Sendable {
             fatalError("kqueue init failed")
         }
         descriptor.flags |= FD_CLOEXEC
-        self.registrations = LockedState(PollRegistrations())
+        self.state = LockedState(KqueueState())
     }
 
     private func filter(for event: IOEvent) -> Int16 {
@@ -78,17 +84,28 @@ public struct Kqueue: ~Copyable, PollerProtocol, Sendable {
         }
     }
 
+    private func takeChanges() -> UniqueArray<Event> {
+        var changes = UniqueArray<Event>()
+        state.withLock { current in
+            swap(&changes, &current.changes)
+        }
+        return changes
+    }
+
     public func poll(
         deadline: Instant?,
         into events: inout MutableSpan<Event>
     ) throws -> Int {
+        var changes = takeChanges()
         var count: Int32 = -1
 
         while count < 0 {
             count = Platform.keventWait(
                 descriptor,
+                changes: changes.span,
                 into: &events,
                 timeout: deadline?.timeoutSinceNow)
+            changes.removeAll()
 
             guard count >= 0 || Platform.interrupted() else {
                 throw SystemError()
@@ -100,43 +117,38 @@ public struct Kqueue: ~Copyable, PollerProtocol, Sendable {
 
     public func add(
         handle: Descriptor.Handle,
-        token: PollToken,
         event: IOEvent,
         mask _: IOEventMask
     ) {
-        registrations.withLock { registrations in
-            registrations.insert(token: token, handle: handle)
-        }
-        _ = Platform.keventSubmit(
-            descriptor,
+        let change = Platform.keventChange(
             target: handle,
             filter: filter(for: event),
             flags: UInt16(EV_ADD))
+        state.withLock { current in
+            current.changes.append(change)
+        }
     }
 
     public func remove(
-        token: PollToken,
+        handle: Descriptor.Handle,
         event: IOEvent,
-        remaining: IOEventMask
+        remaining _: IOEventMask
     ) {
-        let handle: Descriptor.Handle?
-        if remaining.isEmpty {
-            handle = registrations.withLock { registrations in
-                registrations.remove(token: token)
-            }
-        } else {
-            handle = registrations.withLock { registrations in
-                registrations.handle(for: token)
-            }
-        }
-        guard let handle else {
-            return
-        }
-        _ = Platform.keventSubmit(
-            descriptor,
+        let change = Platform.keventChange(
             target: handle,
             filter: filter(for: event),
             flags: UInt16(EV_DELETE))
+        state.withLock { current in
+            current.changes.append(change)
+        }
+    }
+
+    public func flush() {
+        let changes = takeChanges()
+        guard !changes.isEmpty else {
+            return
+        }
+        _ = Platform.keventSubmit(descriptor, changes: changes.span)
     }
 }
 
