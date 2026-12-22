@@ -17,12 +17,10 @@ extension Descriptor {
 }
 
 extension Event {
-    init(descriptor: Descriptor, type: IOEvent) {
-        let events: UInt32
-        switch type {
-        case .read: events = EPOLLIN.rawValue
-        case .write: events = EPOLLOUT.rawValue
-        }
+    init(descriptor: Descriptor, mask: IOEventMask) {
+        var events: UInt32 = 0
+        if mask.contains(.read) { events |= EPOLLIN.rawValue }
+        if mask.contains(.write) { events |= EPOLLOUT.rawValue }
         let data = epoll_data_t(fd: descriptor.rawValue)
         self.init(events: events, data: data)
     }
@@ -91,14 +89,40 @@ public struct Epoll: PollerProtocol {
         return events.prefix(upTo: Int(count))
     }
 
-    public mutating func add(socket: Descriptor, event: IOEvent) {
-        var event = Event(descriptor: socket, type: event)
-        epoll_ctl(descriptor.rawValue, EPOLL_CTL_ADD, socket.rawValue, &event)
+    public mutating func add(
+        socket: Descriptor,
+        event _: IOEvent,
+        mask: IOEventMask
+    ) {
+        var event = Event(descriptor: socket, mask: mask)
+        let result = epoll_ctl(
+            descriptor.rawValue,
+            EPOLL_CTL_ADD,
+            socket.rawValue,
+            &event)
+        if result < 0, errno == EEXIST {
+            _ = epoll_ctl(
+                descriptor.rawValue,
+                EPOLL_CTL_MOD,
+                socket.rawValue,
+                &event)
+        }
     }
 
-    public mutating func remove(socket: Descriptor, event: IOEvent) {
-        var event = Event(descriptor: socket, type: event)
-        epoll_ctl(descriptor.rawValue, EPOLL_CTL_DEL, socket.rawValue, &event)
+    public mutating func remove(
+        socket: Descriptor,
+        event _: IOEvent,
+        remaining: IOEventMask
+    ) {
+        var event = Event(descriptor: socket, mask: remaining)
+        let operation = remaining.isEmpty
+            ? EPOLL_CTL_DEL
+            : EPOLL_CTL_MOD
+        _ = epoll_ctl(
+            descriptor.rawValue,
+            operation,
+            socket.rawValue,
+            &event)
     }
 }
 

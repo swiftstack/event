@@ -112,7 +112,6 @@ public struct Kqueue: PollerProtocol {
                     &events, Int32(events.count),
                     &timeout)
             } else {
-                var events = self.events
                 count = kevent(
                     descriptor.rawValue,
                     changes, Int32(changes.count),
@@ -130,12 +129,20 @@ public struct Kqueue: PollerProtocol {
         return events.prefix(upTo: Int(count))
     }
 
-    public mutating func add(socket: Descriptor, event: IOEvent) {
+    public mutating func add(
+        socket: Descriptor,
+        event: IOEvent,
+        mask _: IOEventMask
+    ) {
         let change = Event(descriptor: socket, type: event, action: .add)
         changes.append(change)
     }
 
-    public mutating func remove(socket: Descriptor, event: IOEvent) {
+    public mutating func remove(
+        socket: Descriptor,
+        event: IOEvent,
+        remaining _: IOEventMask
+    ) {
         let change = Event(descriptor: socket, type: event, action: .delete)
         changes.append(change)
     }

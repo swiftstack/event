@@ -1,6 +1,13 @@
 import Platform
 import Synchronization
 
+public enum EventError: Swift.Error, Sendable {
+    case descriptorAlreadyInUse
+    case timeout
+    case terminated
+    case cancelled
+}
+
 public struct Loop: ~Copyable, Sendable {
     private let mutex: Mutex<LoopState>
 
@@ -12,11 +19,7 @@ public struct Loop: ~Copyable, Sendable {
         case idle, running, terminating
     }
 
-    public enum Error: Swift.Error {
-        case descriptorAlreadyInUse
-        case timeout
-        case terminated
-    }
+    public typealias Error = EventError
 
     public var state: State {
         mutex.withLock { $0.state }
@@ -79,31 +82,126 @@ public struct Loop: ~Copyable, Sendable {
         event: IOEvent,
         deadline: Instant?
     ) async throws {
+        let id = allocateWaiterID()
         try await withUnsafeThrowingContinuation { continuation in
-            let failure: Loop.Error? = mutex.withLock { state in
-                if state.eventHandlers.contains(socket, event: event) {
-                    return .descriptorAlreadyInUse
-                }
-                let id = state.nextWaiterID
-                state.nextWaiterID &+= 1
-                state.eventHandlers.insert(
-                    Waiter(continuation: continuation, id: id),
-                    for: socket,
-                    event: event)
-                state.pendingCount += 1
-                state.poller.add(socket: socket, event: event)
-                if let deadline {
-                    state.insertTimer(Timer(
-                        deadline: deadline,
-                        descriptor: socket,
-                        event: event,
-                        id: id))
-                }
-                return nil
-            }
-            if let failure {
+            let result = enqueue(
+                for: socket,
+                event: event,
+                deadline: deadline,
+                id: id,
+                continuation: continuation,
+                autoStart: false)
+            if let failure = result.failure {
                 continuation.resume(throwing: failure)
             }
+        }
+    }
+
+    func allocateWaiterID() -> UInt64 {
+        mutex.withLock { state in
+            let id = state.nextWaiterID
+            state.nextWaiterID &+= 1
+            return id
+        }
+    }
+
+    func enqueue(
+        for socket: Descriptor,
+        event: IOEvent,
+        deadline: Instant?,
+        id: UInt64,
+        continuation: UnsafeContinuation<Void, Swift.Error>,
+        autoStart: Bool
+    ) -> (failure: Loop.Error?, startDriver: Bool) {
+        if Task.isCancelled {
+            return (.cancelled, false)
+        }
+        return mutex.withLock { state in
+            if state.eventHandlers.contains(socket, event: event) {
+                return (.descriptorAlreadyInUse, false)
+            }
+            state.eventHandlers.insert(
+                Waiter(continuation: continuation, id: id),
+                for: socket,
+                event: event)
+            state.pendingCount += 1
+            state.poller.add(
+                socket: socket,
+                event: event,
+                mask: state.eventHandlers.mask(for: socket))
+            if let deadline {
+                state.insertTimer(Timer(
+                    deadline: deadline,
+                    descriptor: socket,
+                    event: event,
+                    id: id))
+            }
+            if autoStart && !state.autoDriverRunning {
+                state.autoDriverRunning = true
+                return (nil, true)
+            }
+            return (nil, false)
+        }
+    }
+
+    func cancelWaiter(
+        for socket: Descriptor,
+        event: IOEvent,
+        id: UInt64
+    ) {
+        var completions = UniqueArray<Completion>()
+        mutex.withLock { state in
+            if let waiter = state.detachWaiter(
+                for: socket,
+                event: event,
+                matching: id
+            ) {
+                completions.append(Completion(
+                    waiter: consume waiter,
+                    error: .cancelled))
+            }
+        }
+        resume(&completions)
+    }
+
+    func driveAuto() async {
+        while true {
+            var completions = UniqueArray<Completion>()
+            var pollError: Swift.Error?
+            let keepGoing = mutex.withLock { state -> Bool in
+                guard state.autoDriverRunning else { return false }
+                guard state.pendingCount > 0 else {
+                    state.autoDriverRunning = false
+                    return false
+                }
+                do {
+                    let deadline = state.pollDeadline(
+                        within: .milliseconds(2))
+                    try state.pollStep(
+                        deadline: deadline,
+                        completions: &completions)
+                    state.expire(now: .now, completions: &completions)
+                } catch {
+                    pollError = error
+                    state.autoDriverRunning = false
+                    state.cancelPending(completions: &completions)
+                }
+                if state.pendingCount == 0 {
+                    state.autoDriverRunning = false
+                    return false
+                }
+                return state.autoDriverRunning
+            }
+
+            resume(&completions)
+            if pollError != nil {
+                logger.error("poll error")
+                break
+            }
+            if !keepGoing {
+                break
+            }
+            await Task.yield()
         }
     }
 
@@ -171,6 +269,7 @@ struct LoopState: ~Copyable {
     var pendingCount = 0
     var nextWaiterID: UInt64 = 0
     var state: Loop.State = .idle
+    var autoDriverRunning = false
 }
 
 // MARK: - Poll and expire
@@ -251,7 +350,10 @@ extension LoopState {
             removeTimer(at: timerIndex)
         }
         pendingCount -= 1
-        poller.remove(socket: descriptor, event: event)
+        poller.remove(
+            socket: descriptor,
+            event: event,
+            remaining: eventHandlers.mask(for: descriptor))
         return waiter
     }
 
@@ -264,7 +366,10 @@ extension LoopState {
         var pending = eventHandlers.drain()
         while !pending.isEmpty {
             let item = pending.removeLast()
-            poller.remove(socket: item.descriptor, event: item.event)
+            poller.remove(
+                socket: item.descriptor,
+                event: item.event,
+                remaining: [])
             completions.append(Completion(
                 waiter: consume item.waiter,
                 error: .terminated))
@@ -522,6 +627,15 @@ struct EventHandlers: ~Copyable {
             slots[index].writeID = id
             slots[index].write = consume waiter
         }
+    }
+
+    mutating func mask(for descriptor: Descriptor) -> IOEventMask {
+        guard let index = findOccupied(descriptor) else {
+            return IOEventMask()
+        }
+        return IOEventMask(
+            read: slots[index].readID != nil,
+            write: slots[index].writeID != nil)
     }
 
     mutating func waiterInfo(
