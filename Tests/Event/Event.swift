@@ -155,6 +155,33 @@ extension EventTests {
         try await reader.value
     }
 
+    @Test("descriptor wait survives fd reuse")
+    func descriptorWaitFDReuse() async throws {
+        for _ in 0..<16 {
+            let old = try createSocketPair()
+            do {
+                try await old.client.wait(
+                    for: .read,
+                    deadline: .now + 5.ms)
+                Issue.record("old wait should time out")
+            } catch EventError.timeout {
+            }
+            try old.client.close()
+            try old.server.close()
+
+            let fresh = try createSocketPair()
+            do {
+                try await fresh.client.wait(
+                    for: .read,
+                    deadline: .now + 5.ms)
+                Issue.record("fresh wait should time out")
+            } catch EventError.timeout {
+            }
+            try fresh.client.close()
+            try fresh.server.close()
+        }
+    }
+
     @Test("descriptor wait without deadline")
     func descriptorWaitWithoutDeadline() async throws {
         let sv = try createSocketPair()
@@ -164,6 +191,28 @@ extension EventTests {
         try await Task.sleep(for: .milliseconds(5))
         _ = try write(sv.client, [9])
         try await reader.value
+    }
+
+    @Test("descriptor wait immediate cancellation")
+    func descriptorWaitImmediateCancellation() async throws {
+        let sv = try createSocketPair()
+        for _ in 0..<100 {
+            let waiter = Task {
+                try await sv.client.wait(
+                    for: .read,
+                    deadline: .now + 100.ms)
+            }
+            waiter.cancel()
+            do {
+                try await waiter.value
+                Issue.record("wait should be canceled")
+            } catch EventError.cancelled {
+            } catch EventError.timeout {
+                Issue.record("cancellation was lost")
+            } catch {
+                Issue.record("unexpected error: \(error)")
+            }
+        }
     }
 
     @Test("descriptor wait concurrent cancellations")

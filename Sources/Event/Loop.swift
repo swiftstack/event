@@ -168,12 +168,12 @@ public struct Loop: ~Copyable, Sendable {
         startDriver: Bool,
         signal: Bool
     ) {
-        if Task.isCancelled {
-            return (.cancelled, false, false)
-        }
         let token = PollToken(rawValue: handle.token)
         let result = mutex.withLock { state
             -> (failure: Loop.Error?, startDriver: Bool, signal: Bool) in
+            if Task.isCancelled {
+                return (.cancelled, false, false)
+            }
             if state.eventHandlers.contains(token, event: event) {
                 return (.descriptorAlreadyInUse, false, false)
             }
