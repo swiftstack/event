@@ -59,7 +59,7 @@ extension Event {
 @_spi(EventDriver)
 public struct Kqueue: ~Copyable, PollerProtocol, Sendable {
     var descriptor: Descriptor
-    let registrations: Mutex<PollRegistrations>
+    let registrations: LockedState<PollRegistrations>
 
     public init() {
         do {
@@ -68,7 +68,7 @@ public struct Kqueue: ~Copyable, PollerProtocol, Sendable {
             fatalError("kqueue init failed")
         }
         descriptor.flags |= FD_CLOEXEC
-        self.registrations = Mutex(PollRegistrations())
+        self.registrations = LockedState(PollRegistrations())
     }
 
     private func filter(for event: IOEvent) -> Int16 {

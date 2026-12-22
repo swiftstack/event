@@ -12,12 +12,12 @@ public enum EventError: Swift.Error, Sendable {
 
 @_spi(EventDriver)
 public struct Loop: ~Copyable, Sendable {
-    private let mutex: Mutex<LoopState>
+    private let mutex: LockedState<LoopState>
     private let poller: Poller
     private let wakeup: Pipe
 
     public init() {
-        mutex = Mutex(LoopState())
+        mutex = LockedState(LoopState())
         poller = Poller()
         wakeup = Loop.makeWakeup()
         let wakeupHandle = wakeup.read.handle

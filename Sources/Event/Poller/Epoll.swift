@@ -49,7 +49,7 @@ extension Event {
 @_spi(EventDriver)
 public struct Epoll: ~Copyable, PollerProtocol, Sendable {
     var descriptor: Descriptor
-    let registrations: Mutex<PollRegistrations>
+    let registrations: LockedState<PollRegistrations>
 
     public init() {
         do {
@@ -58,7 +58,7 @@ public struct Epoll: ~Copyable, PollerProtocol, Sendable {
         } catch {
             fatalError("epoll init failed")
         }
-        self.registrations = Mutex(PollRegistrations())
+        self.registrations = LockedState(PollRegistrations())
     }
 
     private func maskBits(_ mask: IOEventMask) -> UInt32 {
