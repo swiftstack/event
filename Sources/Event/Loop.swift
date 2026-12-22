@@ -63,14 +63,25 @@ public struct Loop: ~Copyable, Sendable {
             var completions = UniqueArray<Completion>()
             var deadline = Instant.now
             var pollEpoch: UInt64 = 0
+            var isRunning = true
             let shouldPoll = mutex.withLock { state -> Bool in
-                guard state.state == .running else { return false }
+                guard state.state == .running else {
+                    isRunning = false
+                    return false
+                }
+                guard state.commands.isEmpty else {
+                    return false
+                }
                 deadline = state.pollDeadline(within: pollerTimeout)
                 pollEpoch = state.commandEpoch
+                state.driverWaiting = true
                 return true
             }
-            if !shouldPoll {
+            if !isRunning {
                 break
+            }
+            if !shouldPoll {
+                continue
             }
 
             var count = 0
@@ -78,6 +89,7 @@ public struct Loop: ~Copyable, Sendable {
                 count = try poll(deadline: deadline, into: &pollEvents)
             } catch {
                 mutex.withLock { state in
+                    state.driverWaiting = false
                     state.state = .idle
                 }
                 logger.error("poll error")
@@ -86,6 +98,7 @@ public struct Loop: ~Copyable, Sendable {
             drainWakeup(&wakeupBuffer)
 
             let keepGoing = mutex.withLock { state -> Bool in
+                state.driverWaiting = false
                 guard state.state == .running else { return false }
                 if state.commandEpoch == pollEpoch {
                     if count > 0 {
@@ -109,6 +122,7 @@ public struct Loop: ~Copyable, Sendable {
         var canceled = UniqueArray<Completion>()
         mutex.withLock { state in
             state.state = .idle
+            state.driverWaiting = false
             state.signalWakeup = true
             state.cancelPending(completions: &canceled)
         }
@@ -120,7 +134,7 @@ public struct Loop: ~Copyable, Sendable {
     public borrowing func terminate() async {
         let shouldSignal = mutex.withLock { state -> Bool in
             state.state = .terminating
-            return state.signalWakeup
+            return state.driverWaiting && state.signalWakeup
         }
         if shouldSignal {
             signalWakeup()
@@ -196,11 +210,12 @@ public struct Loop: ~Copyable, Sendable {
                     event: event,
                     id: id))
             }
+            let shouldSignal = state.driverWaiting && state.signalWakeup
             if autoStart && !state.autoDriverRunning {
                 state.autoDriverRunning = true
-                return (nil, true, state.signalWakeup)
+                return (nil, true, shouldSignal)
             }
-            return (nil, false, state.signalWakeup)
+            return (nil, false, shouldSignal)
         }
         if result.failure == nil, result.signal {
             signalWakeup()
@@ -227,7 +242,7 @@ public struct Loop: ~Copyable, Sendable {
                     waiter: consume pending.waiter,
                     error: .cancelled))
                 canceled = true
-                shouldSignal = state.signalWakeup
+                shouldSignal = state.driverWaiting && state.signalWakeup
             }
         }
         if canceled, shouldSignal {
@@ -242,39 +257,53 @@ public struct Loop: ~Copyable, Sendable {
         while true {
             applyCommands()
 
-            var completions = UniqueArray<Completion>()
             var deadline: Instant?
             var pollEpoch: UInt64 = 0
-            mutex.withLock { state in
+            let shouldPoll = mutex.withLock { state -> Bool in
+                guard state.commands.isEmpty else {
+                    return false
+                }
                 deadline = state.autoPollDeadline()
                 pollEpoch = state.commandEpoch
+                state.driverWaiting = true
+                return true
+            }
+            if !shouldPoll {
+                continue
             }
 
             var count = 0
+            var pollError = false
             do {
                 count = try poll(deadline: deadline, into: &pollEvents)
             } catch {
-                mutex.withLock { state in
+                pollError = true
+            }
+            drainWakeup(&wakeupBuffer)
+
+            var completions = UniqueArray<Completion>()
+            mutex.withLock { state in
+                state.driverWaiting = false
+                if pollError {
                     state.cancelPending(completions: &completions)
+                } else {
+                    if state.commandEpoch == pollEpoch {
+                        if count > 0 {
+                            state.handle(
+                                events: pollEvents,
+                                count: count,
+                                completions: &completions)
+                        }
+                    }
+                    state.expire(now: .now, completions: &completions)
                 }
+            }
+            if pollError {
                 applyCommands()
                 poller.flush()
                 resume(&completions)
                 logger.error("poll error")
                 continue
-            }
-            drainWakeup(&wakeupBuffer)
-
-            mutex.withLock { state in
-                if state.commandEpoch == pollEpoch {
-                    if count > 0 {
-                        state.handle(
-                            events: pollEvents,
-                            count: count,
-                            completions: &completions)
-                    }
-                }
-                state.expire(now: .now, completions: &completions)
             }
             resume(&completions)
         }
@@ -420,6 +449,7 @@ struct LoopState: ~Copyable {
     var nextWaiterID: UInt64 = 0
     var state: Loop.State = .idle
     var autoDriverRunning = false
+    var driverWaiting = false
     var signalWakeup = true
 }
 

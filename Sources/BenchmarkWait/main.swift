@@ -35,3 +35,22 @@ for connections in [16, 64, 256] {
         totalMessages: 100_000,
         deadline: .seconds(1))
 }
+
+print("")
+print("Idle waiters (64 conns, 1s wall)")
+await benchmarkWaitIdle(
+    connections: 64,
+    wall: .seconds(1),
+    deadlineDuration: nil)
+await benchmarkWaitIdle(
+    connections: 64,
+    wall: .seconds(1),
+    deadlineDuration: .seconds(5))
+
+print("")
+print("Cancellation latency while driver sleeps")
+await benchmarkWaitCancelLatency(iterations: 2_000)
+
+print("")
+print("Wake latency while driver sleeps")
+await benchmarkWaitWakeLatency(iterations: 2_000)
