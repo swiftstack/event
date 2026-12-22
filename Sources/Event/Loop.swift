@@ -1,4 +1,4 @@
-import Platform
+@_spi(PlatformSystem) import Platform
 import Synchronization
 
 public enum EventError: Swift.Error, Sendable {
@@ -79,10 +79,11 @@ public struct Loop: ~Copyable, Sendable {
     }
 
     public borrowing func wait(
-        for socket: Descriptor,
+        for socket: borrowing Descriptor,
         event: IOEvent,
         deadline: Instant?
     ) async throws {
+        let socket = socket.rawValue
         let id = allocateWaiterID()
         try await withUnsafeThrowingContinuation { continuation in
             let result = enqueue(
@@ -107,7 +108,7 @@ public struct Loop: ~Copyable, Sendable {
     }
 
     func enqueue(
-        for socket: Descriptor,
+        for socket: Int32,
         event: IOEvent,
         deadline: Instant?,
         id: UInt64,
@@ -145,20 +146,21 @@ public struct Loop: ~Copyable, Sendable {
         }
     }
 
-    func cancelWaiter(
-        for socket: Descriptor,
-        event: IOEvent,
-        id: UInt64
-    ) {
+    func cancelWaiter(id: UInt64) {
         var completions = UniqueArray<Completion>()
         mutex.withLock { state in
-            if let waiter = state.detachWaiter(
-                for: socket,
-                event: event,
-                matching: id
-            ) {
+            if let pending = state.eventHandlers.takeWaiter(id: id) {
+                if let timerIndex = pending.timerIndex {
+                    state.removeTimer(at: timerIndex)
+                }
+                state.pendingCount -= 1
+                state.poller.remove(
+                    socket: pending.descriptor,
+                    event: pending.event,
+                    remaining: state.eventHandlers.mask(
+                        for: pending.descriptor))
                 completions.append(Completion(
-                    waiter: consume waiter,
+                    waiter: consume pending.waiter,
                     error: .cancelled))
             }
         }
@@ -233,7 +235,7 @@ struct Waiter: ~Copyable {
 /// Pending waits with a deadline, kept as a min-heap by deadline.
 struct Timer: Copyable {
     var deadline: Instant
-    var descriptor: Descriptor
+    var descriptor: Int32
     var event: IOEvent
     var id: UInt64
 }
@@ -249,23 +251,27 @@ struct Completion: ~Copyable {
 }
 
 struct Pending: ~Copyable {
-    var descriptor: Descriptor
+    var descriptor: Int32
     var event: IOEvent
+    var timerIndex: Int?
     var waiter: Waiter
 
     init(
-        descriptor: Descriptor,
+        descriptor: Int32,
         event: IOEvent,
+        timerIndex: Int? = nil,
         waiter: consuming Waiter
     ) {
         self.descriptor = descriptor
         self.event = event
+        self.timerIndex = timerIndex
         self.waiter = waiter
     }
 }
 
 struct LoopState: ~Copyable {
     var poller = Poller()
+    var pollEvents = UniqueArray<Event>(repeating: Event(), count: 256)
     var eventHandlers = EventHandlers()
     var timers = UniqueArray<Timer>()
     var pendingCount = 0
@@ -281,10 +287,15 @@ extension LoopState {
         deadline: Instant,
         completions: inout UniqueArray<Completion>
     ) throws {
-        let events = try poller.poll(deadline: deadline)
-        guard events.count != 0 else { return }
+        var count = 0
+        do {
+            var events = pollEvents.mutableSpan
+            count = try poller.poll(deadline: deadline, into: &events)
+        }
+        guard count != 0 else { return }
 
-        for event in events {
+        for index in 0..<count {
+            let event = pollEvents[index]
             let descriptor = event.descriptor
 
             if event.typeOptions.contains(.read) {
@@ -331,7 +342,7 @@ extension LoopState {
     }
 
     mutating func detachWaiter(
-        for descriptor: Descriptor,
+        for descriptor: Int32,
         event: IOEvent,
         matching id: UInt64? = nil
     ) -> Waiter? {
@@ -471,7 +482,7 @@ extension LoopState {
 
 struct EventHandlers: ~Copyable {
     struct Slot: ~Copyable {
-        var key: Descriptor?
+        var key: Int32?
         var tombstone = false
         var readID: UInt64?
         var writeID: UInt64?
@@ -492,11 +503,11 @@ struct EventHandlers: ~Copyable {
         }
     }
 
-    private func hash(_ descriptor: Descriptor) -> Int {
-        return Int(descriptor.rawValue) &* 2_654_435_761
+    private func hash(_ descriptor: Int32) -> Int {
+        return Int(descriptor) &* 2_654_435_761
     }
 
-    private func findOccupied(_ descriptor: Descriptor) -> Int? {
+    private func findOccupied(_ descriptor: Int32) -> Int? {
         let mask = slots.count - 1
         var index = hash(descriptor) & mask
         while true {
@@ -507,14 +518,14 @@ struct EventHandlers: ~Copyable {
                 }
                 return nil
             }
-            if slots[index].key?.rawValue == descriptor.rawValue {
+            if slots[index].key == descriptor {
                 return index
             }
             index = (index + 1) & mask
         }
     }
 
-    private func findInsertIndex(_ descriptor: Descriptor) -> Int {
+    private func findInsertIndex(_ descriptor: Int32) -> Int {
         let mask = slots.count - 1
         var index = hash(descriptor) & mask
         var firstTombstone: Int?
@@ -581,7 +592,7 @@ struct EventHandlers: ~Copyable {
     }
 
     mutating func contains(
-        _ descriptor: Descriptor,
+        _ descriptor: Int32,
         event: IOEvent
     ) -> Bool {
         guard let index = findOccupied(descriptor) else {
@@ -595,7 +606,7 @@ struct EventHandlers: ~Copyable {
 
     mutating func insert(
         _ waiter: consuming Waiter,
-        for descriptor: Descriptor,
+        for descriptor: Int32,
         event: IOEvent
     ) {
         let id = waiter.id
@@ -631,7 +642,7 @@ struct EventHandlers: ~Copyable {
         }
     }
 
-    mutating func mask(for descriptor: Descriptor) -> IOEventMask {
+    mutating func mask(for descriptor: Int32) -> IOEventMask {
         guard let index = findOccupied(descriptor) else {
             return IOEventMask()
         }
@@ -641,7 +652,7 @@ struct EventHandlers: ~Copyable {
     }
 
     mutating func waiterInfo(
-        for descriptor: Descriptor,
+        for descriptor: Int32,
         event: IOEvent
     ) -> (id: UInt64, timerIndex: Int?)? {
         guard let index = findOccupied(descriptor) else {
@@ -659,7 +670,7 @@ struct EventHandlers: ~Copyable {
 
     mutating func setTimerIndex(
         _ timerIndex: Int?,
-        for descriptor: Descriptor,
+        for descriptor: Int32,
         event: IOEvent,
         id: UInt64
     ) {
@@ -679,7 +690,7 @@ struct EventHandlers: ~Copyable {
     }
 
     mutating func takeWaiter(
-        for descriptor: Descriptor,
+        for descriptor: Int32,
         event: IOEvent,
         id: UInt64
     ) -> Waiter? {
@@ -706,6 +717,47 @@ struct EventHandlers: ~Copyable {
             tombstones += 1
         }
         return result
+    }
+
+    mutating func takeWaiter(id: UInt64) -> Pending? {
+        for index in 0..<slots.count {
+            guard let key = slots[index].key else { continue }
+            let event: IOEvent
+            let timerIndex: Int?
+            if slots[index].readID == id {
+                event = .read
+                timerIndex = slots[index].readTimerIndex
+            } else if slots[index].writeID == id {
+                event = .write
+                timerIndex = slots[index].writeTimerIndex
+            } else {
+                continue
+            }
+            var waiter: Waiter? = nil
+            switch event {
+            case .read:
+                swap(&slots[index].read, &waiter)
+                slots[index].readID = nil
+                slots[index].readTimerIndex = nil
+            case .write:
+                swap(&slots[index].write, &waiter)
+                slots[index].writeID = nil
+                slots[index].writeTimerIndex = nil
+            }
+            if slots[index].readID == nil && slots[index].writeID == nil {
+                slots[index].key = nil
+                slots[index].tombstone = true
+                count -= 1
+                tombstones += 1
+            }
+            guard let waiter else { return nil }
+            return Pending(
+                descriptor: key,
+                event: event,
+                timerIndex: timerIndex,
+                waiter: consume waiter)
+        }
+        return nil
     }
 
     mutating func drain() -> UniqueArray<Pending> {

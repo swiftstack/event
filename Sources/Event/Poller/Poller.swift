@@ -1,4 +1,4 @@
-import Platform
+@_spi(PlatformSystem) import Platform
 
 public enum IOEvent: Sendable {
     case read, write
@@ -23,28 +23,32 @@ public struct IOEventMask: OptionSet, Sendable {
     public static let write = IOEventMask(rawValue: 1 << 1)
 }
 
-protocol PollerProtocol {
+protocol PollerProtocol: ~Copyable {
     var descriptor: Descriptor { get }
-    mutating func poll(deadline: Instant?) throws -> ArraySlice<Event>
+    mutating func poll(
+        deadline: Instant?,
+        into events: inout MutableSpan<Event>
+    ) throws -> Int
     mutating func add(
-        socket: Descriptor,
+        socket: Int32,
         event: IOEvent,
         mask: IOEventMask)
     mutating func remove(
-        socket: Descriptor,
+        socket: Int32,
         event: IOEvent,
         remaining: IOEventMask)
 }
 
 extension PollerProtocol {
-    mutating func clear(socket: Descriptor) {
+    mutating func clear(socket: Int32) {
         remove(socket: socket, event: .read, remaining: [])
         remove(socket: socket, event: .write, remaining: [])
     }
 }
 
-extension Poller: Equatable {
-    public static func == (lhs: Poller, rhs: Poller) -> Bool {
-        return lhs.descriptor == rhs.descriptor
+@_spi(EventDriver)
+extension Poller {
+    public borrowing func isEqual(to other: borrowing Poller) -> Bool {
+        descriptor.rawValue == other.descriptor.rawValue
     }
 }

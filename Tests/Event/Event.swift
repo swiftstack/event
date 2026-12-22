@@ -1,5 +1,5 @@
 import Testing
-import Platform
+@_spi(PlatformSystem) import Platform
 @testable import Event
 
 #if os(Linux)
@@ -10,15 +10,25 @@ extension Int {
     var ms: Instant.Duration { .milliseconds(self) }
 }
 
-func createSocketPair() throws -> (Descriptor, Descriptor) {
-    let zero = Descriptor(rawValue: 0)!
-    var sv: (Descriptor, Descriptor) = (zero, zero)
+final class SocketPair: @unchecked Sendable {
+    let client: Descriptor
+    let server: Descriptor
 
+    init(client: consuming Descriptor, server: consuming Descriptor) {
+        self.client = client
+        self.server = server
+    }
+}
+
+func createSocketPair() throws -> SocketPair {
+    var sv: (Int32, Int32) = (-1, -1)
     try withUnsafeMutableBytes(of: &sv) { buffer in
         let buffer = buffer.baseAddress?.assumingMemoryBound(to: Int32.self)
         try system { socketpair(PF_LOCAL, SOCK_STREAM, 0, buffer) }
     }
-    return sv
+    return SocketPair(
+        client: Descriptor(owning: sv.0)!,
+        server: Descriptor(owning: sv.1)!)
 }
 
 extension EventTests {
@@ -28,12 +38,12 @@ extension EventTests {
         let message = "test"
         let sv = try createSocketPair()
 
-        try await sv.0.wait(for: .write, deadline: .now + 10.ms)
-        _ = write(sv.0.rawValue, message, message.count)
-        try await sv.1.wait(for: .read, deadline: .now + 10.ms)
+        try await sv.client.wait(for: .write, deadline: .now + 10.ms)
+        _ = write(sv.client.rawValue, message, message.count)
+        try await sv.server.wait(for: .read, deadline: .now + 10.ms)
 
         var buffer = [UInt8](repeating: 0, count: message.count)
-        _ = read(sv.1.rawValue, &buffer, message.count)
+        _ = read(sv.server.rawValue, &buffer, message.count)
         #expect(String(decoding: buffer, as: UTF8.self) == message)
     }
 
@@ -43,14 +53,14 @@ extension EventTests {
         let sv = try createSocketPair()
 
         let writer = Task {
-            try await sv.0.wait(for: .write, deadline: .now + 10.ms)
-            _ = write(sv.0.rawValue, message, message.count)
+            try await sv.client.wait(for: .write, deadline: .now + 10.ms)
+            _ = write(sv.client.rawValue, message, message.count)
         }
 
         let reader = Task {
-            try await sv.1.wait(for: .read, deadline: .now + 10.ms)
+            try await sv.server.wait(for: .read, deadline: .now + 10.ms)
             var buffer = [UInt8](repeating: 0, count: message.count)
-            _ = read(sv.1.rawValue, &buffer, message.count)
+            _ = read(sv.server.rawValue, &buffer, message.count)
             #expect(String(decoding: buffer, as: UTF8.self) == message)
         }
 
@@ -62,16 +72,16 @@ extension EventTests {
     func descriptorWaitReady() async throws {
         let sv = try createSocketPair()
         var byte: UInt8 = 42
-        _ = write(sv.0.rawValue, &byte, 1)
+        _ = write(sv.client.rawValue, &byte, 1)
 
-        try await sv.1.wait(for: .read, deadline: .now + 100.ms)
+        try await sv.server.wait(for: .read, deadline: .now + 100.ms)
     }
 
     @Test("descriptor wait timeout")
     func descriptorWaitTimeout() async throws {
         let sv = try createSocketPair()
         do {
-            try await sv.0.wait(for: .read, deadline: .now + 5.ms)
+            try await sv.client.wait(for: .read, deadline: .now + 5.ms)
             Issue.record("wait should time out")
         } catch EventError.timeout {
         } catch {
@@ -83,7 +93,7 @@ extension EventTests {
     func descriptorWaitCancellation() async throws {
         let sv = try createSocketPair()
         let waiter = Task {
-            try await sv.0.wait(for: .read, deadline: nil)
+            try await sv.client.wait(for: .read, deadline: nil)
         }
         try await Task.sleep(for: .milliseconds(5))
         waiter.cancel()
@@ -100,15 +110,15 @@ extension EventTests {
     func descriptorWaitReadAndWrite() async throws {
         let sv = try createSocketPair()
         let writer = Task {
-            try await sv.0.wait(for: .write, deadline: .now + 100.ms)
+            try await sv.client.wait(for: .write, deadline: .now + 100.ms)
         }
         let reader = Task {
-            try await sv.0.wait(for: .read, deadline: .now + 100.ms)
+            try await sv.client.wait(for: .read, deadline: .now + 100.ms)
         }
 
         try await writer.value
         var byte: UInt8 = 7
-        _ = write(sv.1.rawValue, &byte, 1)
+        _ = write(sv.server.rawValue, &byte, 1)
         try await reader.value
     }
 
@@ -116,11 +126,11 @@ extension EventTests {
     func descriptorWaitWithoutDeadline() async throws {
         let sv = try createSocketPair()
         let reader = Task {
-            try await sv.1.wait(for: .read)
+            try await sv.server.wait(for: .read)
         }
         try await Task.sleep(for: .milliseconds(5))
         var byte: UInt8 = 9
-        _ = write(sv.0.rawValue, &byte, 1)
+        _ = write(sv.client.rawValue, &byte, 1)
         try await reader.value
     }
 }

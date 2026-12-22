@@ -1,5 +1,5 @@
 @_spi(EventDriver) import Event
-import Platform
+@_spi(PlatformSystem) import Platform
 import Synchronization
 
 // A high-load server simulation: many socket pairs echo traffic through the
@@ -12,7 +12,7 @@ private let payload: [UInt8] = (0..<128).map { UInt8(truncatingIfNeeded: $0) }
 
 private func echo(
     _ loop: borrowing Loop,
-    _ socket: Descriptor,
+    _ socket: borrowing Descriptor,
     _ messages: Int,
     _ deadline: Duration?
 ) async -> Int {
@@ -47,7 +47,7 @@ private func echo(
 
 private func client(
     _ loop: borrowing Loop,
-    _ socket: Descriptor,
+    _ socket: borrowing Descriptor,
     _ messages: Int,
     _ deadline: Duration?
 ) async -> Int {
@@ -104,7 +104,7 @@ func benchmarkServer(
     let perConnection = max(1, totalMessages / connections)
     let state = Mutex((remaining: 2 * connections, completed: 0))
 
-    var pairs = UniqueArray<(Descriptor, Descriptor)>()
+    var pairs = UniqueArray<SocketPair>()
     pairs.reserveCapacity(connections)
     for _ in 0..<connections {
         pairs.append(try! createSocketPair())
@@ -115,11 +115,11 @@ func benchmarkServer(
     for i in 0..<pairs.count {
         let pair = pairs[i]
         _ = Task {
-            _ = await echo(loop, pair.1, perConnection, deadline)
+            _ = await echo(loop, pair.server, perConnection, deadline)
             await finish(state, loop, 0)
         }
         _ = Task {
-            let completed = await client(loop, pair.0, perConnection, deadline)
+            let completed = await client(loop, pair.client, perConnection, deadline)
             await finish(state, loop, completed)
         }
     }
@@ -149,8 +149,4 @@ func benchmarkServer(
             + " \(Int(Double(completed) / seconds)) rt/s,"
             + " \(Int(megabytes)) MB/s")
 
-    for i in 0..<pairs.count {
-        close(pairs[i].0.rawValue)
-        close(pairs[i].1.rawValue)
-    }
 }

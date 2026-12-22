@@ -1,5 +1,5 @@
 @_spi(EventDriver) import Event
-import Platform
+@_spi(PlatformSystem) import Platform
 
 let iterations = 100_000
 
@@ -12,11 +12,11 @@ func communicate() async {
     Task {
         for _ in 0..<iterations {
             try await loop.wait(
-                for: sv.0,
+                for: sv.client,
                 event: .write,
                 deadline: .now.advanced(by: .milliseconds(10))
             )
-            write(sv.0.rawValue, message, message.count)
+            write(sv.client.rawValue, message, message.count)
         }
     }
 
@@ -24,11 +24,11 @@ func communicate() async {
         var buffer = [UInt8](repeating: 0, count: message.count)
         for _ in 0..<iterations {
             try await loop.wait(
-                for: sv.1,
+                for: sv.server,
                 event: .read,
                 deadline: .now.advanced(by: .milliseconds(10))
             )
-            read(sv.1.rawValue, &buffer, message.count)
+            read(sv.server.rawValue, &buffer, message.count)
         }
         precondition(buffer == message)
         await loop.terminate()

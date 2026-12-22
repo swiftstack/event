@@ -1,6 +1,6 @@
 #if os(macOS) || os(iOS)
 
-import Platform
+@_spi(PlatformSystem) import Platform
 
 @_spi(EventDriver)
 public typealias Poller = Kqueue
@@ -20,7 +20,7 @@ extension Event {
         case add, delete
     }
 
-    init(descriptor: Descriptor, type: IOEvent, action: Action) {
+    init(descriptor: Int32, type: IOEvent, action: Action) {
         let filter: Int32
         switch type {
         case .read: filter = EVFILT_READ
@@ -32,7 +32,7 @@ extension Event {
         case .delete: flags = EV_DELETE
         }
         self.init(
-            ident: UInt(descriptor.rawValue),
+            ident: UInt(descriptor),
             filter: Int16(filter),
             flags: UInt16(flags),
             fflags: 0,
@@ -40,8 +40,8 @@ extension Event {
             udata: nil)
     }
 
-    public var descriptor: Descriptor {
-        return Descriptor(rawValue: Int32(self.ident))!
+    public var descriptor: Int32 {
+        return Int32(self.ident)
     }
 }
 
@@ -88,70 +88,79 @@ extension Event {
 }
 
 @_spi(EventDriver)
-public struct Kqueue: PollerProtocol {
+public struct Kqueue: ~Copyable, PollerProtocol {
     var descriptor: Descriptor
-    var events: [Event]
-    var changes: [Event]
-
-    var pollSize = 256
 
     public init() {
         let fd = kqueue()
-        guard let descriptor = Descriptor(rawValue: fd) else {
+        guard let descriptor = Descriptor(owning: fd) else {
             fatalError("kqueue init failed")
         }
         descriptor.flags |= FD_CLOEXEC
         self.descriptor = descriptor
-
-        self.events = [Event](repeating: Event(), count: pollSize)
-        self.changes = [Event]()
     }
 
-    public mutating func poll(deadline: Instant?) throws -> ArraySlice<Event> {
+    public mutating func poll(
+        deadline: Instant?,
+        into events: inout MutableSpan<Event>
+    ) throws -> Int {
         var count: Int32 = -1
 
         while count < 0 {
-            if let deadline = deadline {
-                var timeout = deadline.timeoutSinceNow
-                count = kevent(
+            count = events.withUnsafeMutableBufferPointer { buffer in
+                if let deadline = deadline {
+                    var timeout = deadline.timeoutSinceNow
+                    return kevent(
+                        descriptor.rawValue,
+                        nil,
+                        0,
+                        buffer.baseAddress,
+                        Int32(buffer.count),
+                        &timeout)
+                }
+                return kevent(
                     descriptor.rawValue,
-                    changes, Int32(changes.count),
-                    &events, Int32(events.count),
-                    &timeout)
-            } else {
-                count = kevent(
-                    descriptor.rawValue,
-                    changes, Int32(changes.count),
-                    &events, Int32(events.count),
+                    nil,
+                    0,
+                    buffer.baseAddress,
+                    Int32(buffer.count),
                     nil)
             }
-
-            changes = []
 
             guard count >= 0 || errno == EINTR else {
                 throw SystemError()
             }
         }
 
-        return events.prefix(upTo: Int(count))
+        return Int(count)
+    }
+
+    private mutating func submit(_ change: Event) {
+        var change = change
+        var timeout = timespec(tv_sec: 0, tv_nsec: 0)
+        _ = kevent(
+            descriptor.rawValue,
+            &change,
+            1,
+            nil,
+            0,
+            &timeout)
     }
 
     public mutating func add(
-        socket: Descriptor,
+        socket: Int32,
         event: IOEvent,
         mask _: IOEventMask
     ) {
-        let change = Event(descriptor: socket, type: event, action: .add)
-        changes.append(change)
+        submit(Event(descriptor: socket, type: event, action: .add))
     }
 
     public mutating func remove(
-        socket: Descriptor,
+        socket: Int32,
         event: IOEvent,
         remaining _: IOEventMask
     ) {
-        let change = Event(descriptor: socket, type: event, action: .delete)
-        changes.append(change)
+        submit(Event(descriptor: socket, type: event, action: .delete))
     }
 }
 

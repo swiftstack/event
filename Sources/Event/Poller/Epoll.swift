@@ -1,7 +1,7 @@
 #if os(Linux)
 
 import CEpoll
-import Platform
+@_spi(PlatformSystem) import Platform
 
 @_spi(EventDriver)
 public typealias Poller = Epoll
@@ -21,16 +21,16 @@ extension Descriptor {
 
 @_spi(EventDriver)
 extension Event {
-    init(descriptor: Descriptor, mask: IOEventMask) {
+    init(descriptor: Int32, mask: IOEventMask) {
         var events: UInt32 = 0
         if mask.contains(.read) { events |= EPOLLIN.rawValue }
         if mask.contains(.write) { events |= EPOLLOUT.rawValue }
-        let data = epoll_data_t(fd: descriptor.rawValue)
+        let data = epoll_data_t(fd: descriptor)
         self.init(events: events, data: data)
     }
 
-    public var descriptor: Descriptor {
-        return Descriptor(rawValue: self.data.fd)!
+    public var descriptor: Int32 {
+        return self.data.fd
     }
 }
 
@@ -66,38 +66,42 @@ extension Event {
 }
 
 @_spi(EventDriver)
-public struct Epoll: PollerProtocol {
+public struct Epoll: ~Copyable, PollerProtocol {
     var descriptor: Descriptor
-    var events: [Event]
-
-    var pollSize = 256
 
     public init() {
         let fd = epoll_create1(Int32(EPOLL_CLOEXEC))
-        guard let descriptor = Descriptor(rawValue: fd) else {
+        guard let descriptor = Descriptor(owning: fd) else {
             fatalError("epoll init failed")
         }
         self.descriptor = descriptor
-
-        self.events = [Event](repeating: Event(), count: pollSize)
     }
 
-    public mutating func poll(deadline: Instant?) throws -> ArraySlice<Event> {
+    public mutating func poll(
+        deadline: Instant?,
+        into events: inout MutableSpan<Event>
+    ) throws -> Int {
         var count: Int32 = -1
         while count < 0 {
-            count = epoll_wait(
-                descriptor.rawValue,
-                &events, Int32(events.count),
-                deadline?.timeoutSinceNow ?? -1)
+            count = events.withUnsafeMutableBufferPointer { buffer in
+                guard let baseAddress = buffer.baseAddress else {
+                    return 0
+                }
+                return epoll_wait(
+                    descriptor.rawValue,
+                    baseAddress,
+                    Int32(buffer.count),
+                    deadline?.timeoutSinceNow ?? -1)
+            }
             guard count >= 0 || errno == EINTR else {
                 throw SystemError()
             }
         }
-        return events.prefix(upTo: Int(count))
+        return Int(count)
     }
 
     public mutating func add(
-        socket: Descriptor,
+        socket: Int32,
         event _: IOEvent,
         mask: IOEventMask
     ) {
@@ -105,19 +109,19 @@ public struct Epoll: PollerProtocol {
         let result = epoll_ctl(
             descriptor.rawValue,
             EPOLL_CTL_ADD,
-            socket.rawValue,
+            socket,
             &event)
         if result < 0, errno == EEXIST {
             _ = epoll_ctl(
                 descriptor.rawValue,
                 EPOLL_CTL_MOD,
-                socket.rawValue,
+                socket,
                 &event)
         }
     }
 
     public mutating func remove(
-        socket: Descriptor,
+        socket: Int32,
         event _: IOEvent,
         remaining: IOEventMask
     ) {
@@ -128,7 +132,7 @@ public struct Epoll: PollerProtocol {
         _ = epoll_ctl(
             descriptor.rawValue,
             operation,
-            socket.rawValue,
+            socket,
             &event)
     }
 }

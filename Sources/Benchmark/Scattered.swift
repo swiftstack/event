@@ -1,5 +1,5 @@
 @_spi(EventDriver) import Event
-import Platform
+@_spi(PlatformSystem) import Platform
 import Synchronization
 
 // Stress continuation lookup with many connections whose wakeups are
@@ -54,7 +54,7 @@ private func patternByte(
 
 private func waitReady(
     _ loop: borrowing Loop,
-    _ socket: Descriptor,
+    _ socket: borrowing Descriptor,
     _ event: IOEvent,
     deadline: Duration?
 ) async -> Bool {
@@ -71,7 +71,7 @@ private func waitReady(
 
 private func readExact(
     _ loop: borrowing Loop,
-    _ socket: Descriptor,
+    _ socket: borrowing Descriptor,
     into buffer: inout UniqueArray<UInt8>,
     count: Int,
     deadline: Duration?
@@ -98,7 +98,7 @@ private func readExact(
 
 private func writeExact(
     _ loop: borrowing Loop,
-    _ socket: Descriptor,
+    _ socket: borrowing Descriptor,
     _ buffer: borrowing UniqueArray<UInt8>,
     count: Int,
     deadline: Duration?
@@ -123,7 +123,7 @@ private func writeExact(
 
 private func scatteredEcho(
     _ loop: borrowing Loop,
-    _ socket: Descriptor,
+    _ socket: borrowing Descriptor,
     connection: Int,
     messages: Int,
     deadline: Duration?
@@ -154,7 +154,7 @@ private func scatteredEcho(
 
 private func scatteredClient(
     _ loop: borrowing Loop,
-    _ socket: Descriptor,
+    _ socket: borrowing Descriptor,
     connection: Int,
     messages: Int,
     deadline: Duration?,
@@ -248,7 +248,7 @@ func benchmarkScatteredServer(
     let ranks = makeWakeRanks(count: connections, seed: seed)
     let state = Mutex((remaining: 2 * connections, completed: 0, bytes: 0))
 
-    var pairs = UniqueArray<(Descriptor, Descriptor)>()
+    var pairs = UniqueArray<SocketPair>()
     pairs.reserveCapacity(connections)
     for _ in 0..<connections {
         pairs.append(try! createSocketPair())
@@ -272,7 +272,7 @@ func benchmarkScatteredServer(
         _ = Task {
             await scatteredEcho(
                 loop,
-                pair.1,
+                pair.server,
                 connection: connection,
                 messages: perConnection,
                 deadline: deadline)
@@ -285,7 +285,7 @@ func benchmarkScatteredServer(
         _ = Task {
             let result = await scatteredClient(
                 loop,
-                pair.0,
+                pair.client,
                 connection: connection,
                 messages: perConnection,
                 deadline: deadline,
@@ -333,8 +333,4 @@ func benchmarkScatteredServer(
             + " \(Int(Double(totals.completed) / elapsedSeconds)) rt/s,"
             + " \(Int(megabytes)) MB/s")
 
-    for i in 0..<pairs.count {
-        close(pairs[i].0.rawValue)
-        close(pairs[i].1.rawValue)
-    }
 }

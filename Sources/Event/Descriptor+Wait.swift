@@ -1,13 +1,13 @@
-import Platform
+@_spi(PlatformSystem) import Platform
 
 private let descriptorRuntime = Loop()
 
 extension Descriptor {
-    public func wait(
+    public borrowing func wait(
         for event: IOEvent,
         deadline: Instant? = nil
     ) async throws {
-        let socket = self
+        let socket = rawValue
         let id = descriptorRuntime.allocateWaiterID()
         try await withTaskCancellationHandler {
             try await withUnsafeThrowingContinuation { continuation in
@@ -27,10 +27,7 @@ extension Descriptor {
                 }
             }
         } onCancel: {
-            descriptorRuntime.cancelWaiter(
-                for: socket,
-                event: event,
-                id: id)
+            descriptorRuntime.cancelWaiter(id: id)
         }
     }
 }

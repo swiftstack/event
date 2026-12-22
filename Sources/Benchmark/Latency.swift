@@ -1,5 +1,5 @@
 @_spi(EventDriver) import Event
-import Platform
+@_spi(PlatformSystem) import Platform
 
 // Round-trip latency over a single connection: the client timestamps every
 // request/response pair and the echo side answers it. Percentiles are more
@@ -16,32 +16,32 @@ func benchmarkLatency(
     deadline: Duration?
 ) async {
     let loop = Loop()
-    let (clientSocket, serverSocket) = try! createSocketPair()
+    let pair = try! createSocketPair()
 
     let echo = Task {
         var buffer = [UInt8](repeating: 0, count: 64)
         while true {
             do {
                 try await loop.wait(
-                    for: serverSocket,
+                    for: pair.server,
                     event: .read,
                     deadline: deadline.map { .now.advanced(by: $0) })
             } catch {
                 break
             }
-            let count = read(serverSocket.rawValue, &buffer, buffer.count)
+            let count = read(pair.server.rawValue, &buffer, buffer.count)
             guard count > 0 else {
                 break
             }
             do {
                 try await loop.wait(
-                    for: serverSocket,
+                    for: pair.server,
                     event: .write,
                     deadline: deadline.map { .now.advanced(by: $0) })
             } catch {
                 break
             }
-            _ = write(serverSocket.rawValue, buffer, count)
+            _ = write(pair.server.rawValue, buffer, count)
         }
     }
 
@@ -55,22 +55,22 @@ func benchmarkLatency(
             let start = ContinuousClock.now
             do {
                 try await loop.wait(
-                    for: clientSocket,
+                    for: pair.client,
                     event: .write,
                     deadline: deadline.map { .now.advanced(by: $0) })
             } catch {
                 break
             }
-            _ = write(clientSocket.rawValue, payload, payload.count)
+            _ = write(pair.client.rawValue, payload, payload.count)
             do {
                 try await loop.wait(
-                    for: clientSocket,
+                    for: pair.client,
                     event: .read,
                     deadline: deadline.map { .now.advanced(by: $0) })
             } catch {
                 break
             }
-            let count = read(clientSocket.rawValue, &buffer, buffer.count)
+            let count = read(pair.client.rawValue, &buffer, buffer.count)
             guard count > 0 else {
                 break
             }
@@ -95,6 +95,6 @@ func benchmarkLatency(
                 + " max \(Int(samples.last!)) µs")
     }
 
-    close(clientSocket.rawValue)
-    close(serverSocket.rawValue)
+    close(pair.client.rawValue)
+    close(pair.server.rawValue)
 }
