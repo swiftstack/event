@@ -25,22 +25,22 @@ public struct IOEventMask: OptionSet, Sendable {
 
 protocol PollerProtocol: ~Copyable {
     var descriptor: Descriptor { get }
-    mutating func poll(
+    func poll(
         deadline: Instant?,
         into events: inout MutableSpan<Event>
     ) throws -> Int
-    mutating func add(
+    func add(
         socket: Int32,
         event: IOEvent,
         mask: IOEventMask)
-    mutating func remove(
+    func remove(
         socket: Int32,
         event: IOEvent,
         remaining: IOEventMask)
 }
 
 extension PollerProtocol {
-    mutating func clear(socket: Int32) {
+    func clear(socket: Int32) {
         remove(socket: socket, event: .read, remaining: [])
         remove(socket: socket, event: .write, remaining: [])
     }

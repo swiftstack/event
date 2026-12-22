@@ -13,9 +13,25 @@ public enum EventError: Swift.Error, Sendable {
 @_spi(EventDriver)
 public struct Loop: ~Copyable, Sendable {
     private let mutex: Mutex<LoopState>
+    private let poller: Poller
+    private let wakeup: Pipe
 
     public init() {
         mutex = Mutex(LoopState())
+        poller = Poller()
+        wakeup = Loop.makeWakeup()
+        poller.add(
+            socket: wakeup.read.rawValue,
+            event: .read,
+            mask: .read)
+    }
+
+    private static func makeWakeup() -> Pipe {
+        do {
+            return try Platform.makePipe()
+        } catch {
+            fatalError("wakeup pipe init failed")
+        }
     }
 
     public enum State: Sendable {
@@ -37,29 +53,51 @@ public struct Loop: ~Copyable, Sendable {
             state.state = .running
         }
 
+        var pollEvents = UniqueArray<Event>(repeating: Event(), count: 256)
+        var wakeupBuffer = UniqueArray<UInt8>(repeating: 0, count: 64)
         while true {
+            applyCommands()
+
             var completions = UniqueArray<Completion>()
-            var pollError: Swift.Error?
-            let keepGoing = mutex.withLock { state -> Bool in
+            var deadline = Instant.now
+            var pollEpoch: UInt64 = 0
+            let shouldPoll = mutex.withLock { state -> Bool in
                 guard state.state == .running else { return false }
-                do {
-                    let deadline = state.pollDeadline(within: pollerTimeout)
-                    try state.pollStep(
-                        deadline: deadline,
-                        completions: &completions)
-                    state.expire(now: .now, completions: &completions)
-                } catch {
-                    pollError = error
+                deadline = state.pollDeadline(within: pollerTimeout)
+                pollEpoch = state.commandEpoch
+                return true
+            }
+            if !shouldPoll {
+                break
+            }
+
+            var count = 0
+            do {
+                count = try poll(deadline: deadline, into: &pollEvents)
+            } catch {
+                mutex.withLock { state in
                     state.state = .idle
                 }
+                logger.error("poll error")
+                break
+            }
+            drainWakeup(&wakeupBuffer)
+
+            let keepGoing = mutex.withLock { state -> Bool in
+                guard state.state == .running else { return false }
+                if state.commandEpoch == pollEpoch {
+                    if count > 0 {
+                        state.handle(
+                            events: pollEvents,
+                            count: count,
+                            completions: &completions)
+                    }
+                }
+                state.expire(now: .now, completions: &completions)
                 return state.state == .running
             }
 
             resume(&completions)
-            if pollError != nil {
-                logger.error("poll error")
-                break
-            }
             if !keepGoing {
                 break
             }
@@ -71,6 +109,7 @@ public struct Loop: ~Copyable, Sendable {
             state.state = .idle
             state.cancelPending(completions: &canceled)
         }
+        applyCommands()
         resume(&canceled)
     }
 
@@ -78,6 +117,7 @@ public struct Loop: ~Copyable, Sendable {
         mutex.withLock { state in
             state.state = .terminating
         }
+        signalWakeup()
     }
 
     public borrowing func wait(
@@ -120,7 +160,8 @@ public struct Loop: ~Copyable, Sendable {
         if Task.isCancelled {
             return (.cancelled, false)
         }
-        return mutex.withLock { state in
+        let result = mutex.withLock { state
+            -> (failure: Loop.Error?, startDriver: Bool) in
             if state.eventHandlers.contains(socket, event: event) {
                 return (.descriptorAlreadyInUse, false)
             }
@@ -129,10 +170,10 @@ public struct Loop: ~Copyable, Sendable {
                 for: socket,
                 event: event)
             state.pendingCount += 1
-            state.poller.add(
+            state.queue(.add(
                 socket: socket,
                 event: event,
-                mask: state.eventHandlers.mask(for: socket))
+                mask: state.eventHandlers.mask(for: socket)))
             if let deadline {
                 state.insertTimer(Timer(
                     deadline: deadline,
@@ -146,68 +187,137 @@ public struct Loop: ~Copyable, Sendable {
             }
             return (nil, false)
         }
+        if result.failure == nil {
+            signalWakeup()
+        }
+        return result
     }
 
     func cancelWaiter(id: UInt64) {
         var completions = UniqueArray<Completion>()
+        var canceled = false
         mutex.withLock { state in
             if let pending = state.eventHandlers.takeWaiter(id: id) {
                 if let timerIndex = pending.timerIndex {
                     state.removeTimer(at: timerIndex)
                 }
                 state.pendingCount -= 1
-                state.poller.remove(
+                state.queue(.remove(
                     socket: pending.descriptor,
                     event: pending.event,
                     remaining: state.eventHandlers.mask(
-                        for: pending.descriptor))
+                        for: pending.descriptor)))
                 completions.append(Completion(
                     waiter: consume pending.waiter,
                     error: .cancelled))
+                canceled = true
             }
+        }
+        if canceled {
+            signalWakeup()
         }
         resume(&completions)
     }
 
-    func driveAuto() async {
+    func driveAuto() {
+        var pollEvents = UniqueArray<Event>(repeating: Event(), count: 256)
+        var wakeupBuffer = UniqueArray<UInt8>(repeating: 0, count: 64)
         while true {
+            applyCommands()
+
             var completions = UniqueArray<Completion>()
-            var pollError: Swift.Error?
-            let keepGoing = mutex.withLock { state -> Bool in
-                guard state.autoDriverRunning else { return false }
-                guard state.pendingCount > 0 else {
-                    state.autoDriverRunning = false
-                    return false
-                }
-                do {
-                    let deadline = state.pollDeadline(
-                        within: .milliseconds(2))
-                    try state.pollStep(
-                        deadline: deadline,
-                        completions: &completions)
-                    state.expire(now: .now, completions: &completions)
-                } catch {
-                    pollError = error
-                    state.autoDriverRunning = false
-                    state.cancelPending(completions: &completions)
-                }
-                if state.pendingCount == 0 {
-                    state.autoDriverRunning = false
-                    return false
-                }
-                return state.autoDriverRunning
+            var deadline: Instant?
+            var pollEpoch: UInt64 = 0
+            mutex.withLock { state in
+                deadline = state.autoPollDeadline()
+                pollEpoch = state.commandEpoch
             }
 
-            resume(&completions)
-            if pollError != nil {
+            var count = 0
+            do {
+                count = try poll(deadline: deadline, into: &pollEvents)
+            } catch {
+                mutex.withLock { state in
+                    state.cancelPending(completions: &completions)
+                }
+                applyCommands()
+                resume(&completions)
                 logger.error("poll error")
-                break
+                continue
             }
-            if !keepGoing {
-                break
+            drainWakeup(&wakeupBuffer)
+
+            mutex.withLock { state in
+                if state.commandEpoch == pollEpoch {
+                    if count > 0 {
+                        state.handle(
+                            events: pollEvents,
+                            count: count,
+                            completions: &completions)
+                    }
+                }
+                state.expire(now: .now, completions: &completions)
             }
-            await Task.yield()
+            resume(&completions)
         }
+    }
+
+    private borrowing func signalWakeup() {
+        var byte: UInt8 = 1
+        withUnsafeBytes(of: &byte) { raw in
+            guard let address = raw.baseAddress else {
+                return
+            }
+            let pointer = address.assumingMemoryBound(to: UInt8.self)
+            let bytes = Span<UInt8>(_unsafeStart: pointer, count: 1)
+            do {
+                _ = try Platform.write(wakeup.write, bytes)
+            } catch {}
+        }
+    }
+
+    private borrowing func drainWakeup(
+        _ buffer: inout UniqueArray<UInt8>
+    ) {
+        while true {
+            do {
+                var span = buffer.mutableSpan
+                _ = try Platform.read(wakeup.read, to: &span)
+            } catch {
+                return
+            }
+        }
+    }
+
+    private borrowing func applyCommands() {
+        var commands = UniqueArray<PollerCommand>()
+        mutex.withLock { state in
+            swap(&commands, &state.commands)
+        }
+        guard !commands.isEmpty else { return }
+
+        for index in 0..<commands.count {
+            switch commands[index] {
+            case .add(let socket, let event, let mask):
+                poller.add(
+                    socket: socket,
+                    event: event,
+                    mask: mask)
+            case .remove(let socket, let event, let remaining):
+                poller.remove(
+                    socket: socket,
+                    event: event,
+                    remaining: remaining)
+            }
+        }
+    }
+
+    private borrowing func poll(
+        deadline: Instant?,
+        into events: inout UniqueArray<Event>
+    ) throws -> Int {
+        var span = events.mutableSpan
+        return try poller.poll(deadline: deadline, into: &span)
     }
 
     private borrowing func resume(
@@ -271,11 +381,16 @@ struct Pending: ~Copyable {
     }
 }
 
+enum PollerCommand: Copyable {
+    case add(socket: Int32, event: IOEvent, mask: IOEventMask)
+    case remove(socket: Int32, event: IOEvent, remaining: IOEventMask)
+}
+
 struct LoopState: ~Copyable {
-    var poller = Poller()
-    var pollEvents = UniqueArray<Event>(repeating: Event(), count: 256)
     var eventHandlers = EventHandlers()
     var timers = UniqueArray<Timer>()
+    var commands = UniqueArray<PollerCommand>()
+    var commandEpoch: UInt64 = 0
     var pendingCount = 0
     var nextWaiterID: UInt64 = 0
     var state: Loop.State = .idle
@@ -285,19 +400,20 @@ struct LoopState: ~Copyable {
 // MARK: - Poll and expire
 
 extension LoopState {
-    mutating func pollStep(
-        deadline: Instant,
+    mutating func queue(_ command: PollerCommand) {
+        commands.append(command)
+        commandEpoch &+= 1
+    }
+
+    mutating func handle(
+        events: borrowing UniqueArray<Event>,
+        count: Int,
         completions: inout UniqueArray<Completion>
-    ) throws {
-        var count = 0
-        do {
-            var events = pollEvents.mutableSpan
-            count = try poller.poll(deadline: deadline, into: &events)
-        }
+    ) {
         guard count != 0 else { return }
 
         for index in 0..<count {
-            let event = pollEvents[index]
+            let event = events[index]
             let descriptor = event.descriptor
 
             if event.typeOptions.contains(.read) {
@@ -365,10 +481,10 @@ extension LoopState {
             removeTimer(at: timerIndex)
         }
         pendingCount -= 1
-        poller.remove(
+        queue(.remove(
             socket: descriptor,
             event: event,
-            remaining: eventHandlers.mask(for: descriptor))
+            remaining: eventHandlers.mask(for: descriptor)))
         return waiter
     }
 
@@ -381,10 +497,10 @@ extension LoopState {
         var pending = eventHandlers.drain()
         while !pending.isEmpty {
             let item = pending.removeLast()
-            poller.remove(
+            queue(.remove(
                 socket: item.descriptor,
                 event: item.event,
-                remaining: [])
+                remaining: []))
             completions.append(Completion(
                 waiter: consume item.waiter,
                 error: .terminated))
@@ -402,6 +518,13 @@ extension LoopState {
             return limit
         }
         return min(limit, timers[0].deadline)
+    }
+
+    func autoPollDeadline() -> Instant? {
+        guard !timers.isEmpty else {
+            return nil
+        }
+        return timers[0].deadline
     }
 
     private func timerBefore(_ lhs: Timer, _ rhs: Timer) -> Bool {

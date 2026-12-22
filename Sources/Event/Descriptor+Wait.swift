@@ -22,8 +22,8 @@ extension Descriptor {
                 if let failure = result.failure {
                     continuation.resume(throwing: failure)
                 } else if result.startDriver {
-                    Task {
-                        await descriptorRuntime.driveAuto()
+                    Platform.Thread.detach {
+                        descriptorRuntime.driveAuto()
                     }
                 }
             }

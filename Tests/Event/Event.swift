@@ -133,4 +133,74 @@ extension EventTests {
         _ = write(sv.client.rawValue, &byte, 1)
         try await reader.value
     }
+
+    @Test("descriptor wait concurrent cancellations")
+    func descriptorWaitConcurrentCancellations() async throws {
+        let count = 32
+        var pairs = [SocketPair]()
+        pairs.reserveCapacity(count)
+        for _ in 0..<count {
+            pairs.append(try createSocketPair())
+        }
+
+        var waiters = [Task<Void, Swift.Error>]()
+        waiters.reserveCapacity(count)
+        for pair in pairs {
+            waiters.append(Task {
+                try await pair.client.wait(for: .read, deadline: nil)
+            })
+        }
+
+        try await Task.sleep(for: .milliseconds(5))
+        for waiter in waiters {
+            waiter.cancel()
+        }
+        for waiter in waiters {
+            do {
+                try await waiter.value
+                Issue.record("wait should be canceled")
+            } catch EventError.cancelled {
+            } catch {
+                Issue.record("unexpected error: \(error)")
+            }
+        }
+    }
+
+    @Test("descriptor wait concurrent readiness")
+    func descriptorWaitConcurrentReadiness() async throws {
+        let count = 16
+        var pairs = [SocketPair]()
+        pairs.reserveCapacity(count)
+        for _ in 0..<count {
+            pairs.append(try createSocketPair())
+        }
+
+        var waiters = [Task<Bool, Never>]()
+        waiters.reserveCapacity(count)
+        for pair in pairs {
+            waiters.append(Task {
+                do {
+                    try await pair.client.wait(
+                        for: .read,
+                        deadline: .now + 200.ms)
+                    return true
+                } catch EventError.timeout {
+                    return false
+                } catch {
+                    Issue.record("unexpected error: \(error)")
+                    return false
+                }
+            })
+        }
+
+        try await Task.sleep(for: .milliseconds(5))
+        var byte: UInt8 = 1
+        for (index, pair) in pairs.enumerated() where index % 2 == 0 {
+            _ = write(pair.server.rawValue, &byte, 1)
+        }
+        for (index, waiter) in waiters.enumerated() {
+            let ready = await waiter.value
+            #expect(ready == (index % 2 == 0))
+        }
+    }
 }

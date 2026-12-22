@@ -88,7 +88,7 @@ extension Event {
 }
 
 @_spi(EventDriver)
-public struct Kqueue: ~Copyable, PollerProtocol {
+public struct Kqueue: ~Copyable, PollerProtocol, Sendable {
     var descriptor: Descriptor
 
     public init() {
@@ -100,7 +100,7 @@ public struct Kqueue: ~Copyable, PollerProtocol {
         descriptor.flags |= FD_CLOEXEC
     }
 
-    public mutating func poll(
+    public func poll(
         deadline: Instant?,
         into events: inout MutableSpan<Event>
     ) throws -> Int {
@@ -120,12 +120,12 @@ public struct Kqueue: ~Copyable, PollerProtocol {
         return Int(count)
     }
 
-    private mutating func submit(_ change: Event) {
+    private func submit(_ change: Event) {
         var change = change
         _ = Platform.keventSubmit(descriptor, change: &change)
     }
 
-    public mutating func add(
+    public func add(
         socket: Int32,
         event: IOEvent,
         mask _: IOEventMask
@@ -133,7 +133,7 @@ public struct Kqueue: ~Copyable, PollerProtocol {
         submit(Event(descriptor: socket, type: event, action: .add))
     }
 
-    public mutating func remove(
+    public func remove(
         socket: Int32,
         event: IOEvent,
         remaining _: IOEventMask

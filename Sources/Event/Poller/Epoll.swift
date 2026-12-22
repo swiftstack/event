@@ -65,7 +65,7 @@ extension Event {
 }
 
 @_spi(EventDriver)
-public struct Epoll: ~Copyable, PollerProtocol {
+public struct Epoll: ~Copyable, PollerProtocol, Sendable {
     var descriptor: Descriptor
 
     public init() {
@@ -77,7 +77,7 @@ public struct Epoll: ~Copyable, PollerProtocol {
         }
     }
 
-    public mutating func poll(
+    public func poll(
         deadline: Instant?,
         into events: inout MutableSpan<Event>
     ) throws -> Int {
@@ -94,7 +94,7 @@ public struct Epoll: ~Copyable, PollerProtocol {
         return Int(count)
     }
 
-    public mutating func add(
+    public func add(
         socket: Int32,
         event _: IOEvent,
         mask: IOEventMask
@@ -114,7 +114,7 @@ public struct Epoll: ~Copyable, PollerProtocol {
         }
     }
 
-    public mutating func remove(
+    public func remove(
         socket: Int32,
         event _: IOEvent,
         remaining: IOEventMask
